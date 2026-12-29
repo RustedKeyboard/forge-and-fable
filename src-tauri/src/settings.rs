@@ -31,6 +31,7 @@ pub enum ImageProviderKind {
     ComfyUi,
     Automatic1111Forge,
     OpenAiCompatible,
+    LocalOnDevice,
 }
 
 impl ImageProviderKind {
@@ -40,8 +41,13 @@ impl ImageProviderKind {
             Self::ComfyUi => "comfy_ui",
             Self::Automatic1111Forge => "automatic1111_forge",
             Self::OpenAiCompatible => "open_ai_compatible",
+            Self::LocalOnDevice => "local_on_device",
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Optional async AI scene art settings (default: disabled -> 100% offline modular visuals).
@@ -61,6 +67,12 @@ pub struct ImageArtSettings {
     pub timeout_secs: u64,
     pub negative_prompt: String,
     pub auto_generate_on_turn: bool,
+    pub local_model_path: Option<String>,
+    pub local_taesd_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub vae_tiling: bool,
+    #[serde(default = "default_true")]
+    pub evict_llm_before_generation: bool,
 }
 
 impl Default for ImageArtSettings {
@@ -78,6 +90,10 @@ impl Default for ImageArtSettings {
             timeout_secs: 90,
             negative_prompt: "text, watermark, signature, modern UI, blurry, lowres".to_string(),
             auto_generate_on_turn: false,
+            local_model_path: None,
+            local_taesd_path: None,
+            vae_tiling: true,
+            evict_llm_before_generation: true,
         }
     }
 }
@@ -95,9 +111,9 @@ impl ImageArtSettings {
                 "image art steps must be between 1 and 60".into(),
             ));
         }
-        if !(1.0..=20.0).contains(&self.cfg_scale) {
+        if !(0.0..=20.0).contains(&self.cfg_scale) {
             return Err(AppError::Config(
-                "image art cfg_scale must be between 1.0 and 20.0".into(),
+                "image art cfg_scale must be between 0.0 and 20.0".into(),
             ));
         }
         if self.timeout_secs == 0 {
@@ -105,7 +121,14 @@ impl ImageArtSettings {
                 "image art timeout_secs must be greater than zero".into(),
             ));
         }
-        if self.enabled && self.provider_kind != ImageProviderKind::Disabled {
+        if self.enabled
+            && matches!(
+                self.provider_kind,
+                ImageProviderKind::ComfyUi
+                    | ImageProviderKind::Automatic1111Forge
+                    | ImageProviderKind::OpenAiCompatible
+            )
+        {
             let trimmed = self.base_url.trim();
             if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
                 return Err(AppError::Config(
@@ -322,7 +345,14 @@ impl AppSettings {
                 }
                 #[cfg(feature = "local-llama")]
                 {
-                    let cfg = rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone());
+                    let mut cfg = rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone());
+                    if let Ok(catalog) = crate::hardware_profiler::load_mobile_model_catalog() {
+                        if let Some((_, spec)) =
+                            crate::hardware_profiler::find_catalog_model(&catalog, &self.model)
+                        {
+                            cfg = cfg.with_context_size(spec.recommended_ctx);
+                        }
+                    }
                     Ok(Box::new(rpg_llm::LocalLlamaCpp::new(cfg)?))
                 }
                 #[cfg(not(feature = "local-llama"))]
@@ -334,6 +364,28 @@ impl AppSettings {
                 }
             }
             LlmProviderKind::MobileNpu => {
+                #[cfg(feature = "local-llama")]
+                {
+                    if let Some(ref path_str) = self.local_model_path {
+                        if Path::new(path_str).exists() {
+                            let mut cfg =
+                                rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone());
+                            if let Ok(catalog) =
+                                crate::hardware_profiler::load_mobile_model_catalog()
+                            {
+                                if let Some((_, spec)) =
+                                    crate::hardware_profiler::find_catalog_model(
+                                        &catalog,
+                                        &self.model,
+                                    )
+                                {
+                                    cfg = cfg.with_context_size(spec.recommended_ctx);
+                                }
+                            }
+                            return Ok(Box::new(rpg_llm::LocalLlamaCpp::new(cfg)?));
+                        }
+                    }
+                }
                 #[cfg(feature = "mobile-npu")]
                 {
                     let cfg = rpg_llm::MobileNpuConfig::new(self.model.clone());
@@ -342,7 +394,7 @@ impl AppSettings {
                 #[cfg(not(feature = "mobile-npu"))]
                 {
                     Err(AppError::Config(format!(
-                        "Mobile NPU runtime for '{}' requires building with `--features mobile-npu` on a supported Android/iOS target.",
+                        "No downloaded local GGUF found for '{}' (and Mobile NPU runtime requires `--features mobile-npu`). Download & activate a model in Settings → On-Device Models.",
                         self.model
                     )))
                 }

@@ -14,7 +14,7 @@ name = "forge-and-fable"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["local-llama"]
 local-llama = ["rpg-llm/local-llama"]
 mobile-npu = ["rpg-llm/mobile-npu"]
 
@@ -24,6 +24,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 base64 = "0.22"
 futures-util = "0.3"
+libloading = "0.8"
+png = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rpg-core = { path = "../crates/rpg-core" }
 rpg-llm = { path = "../crates/rpg-llm" }
@@ -37,6 +39,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rpg-llm = { path = "../crates/rpg-llm", features = ["android-static-stdcxx"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

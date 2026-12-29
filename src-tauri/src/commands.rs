@@ -32,6 +32,10 @@ use crate::hardware_profiler::{
     inspect_model_install_status, load_mobile_model_catalog, HardwareRecommendationReport,
     ModelInstallStatus,
 };
+use crate::local_sd::{
+    build_local_image_models_report, find_local_image_model, load_local_image_model_catalog,
+    LocalImageModelKind, LocalImageModelsReport,
+};
 use crate::model_downloader::{
     delete_model_files, download_model_resumable, DownloadOptions, DownloadedModelInfo,
     ModelDownloadEvent,
@@ -41,7 +45,7 @@ use crate::scene_art::{
     SceneArtCacheStats, SceneArtResponse,
 };
 use crate::secret_store::{api_key_slot, image_api_key_slot};
-use crate::settings::{AppSettings, LlmProviderKind, PublicSettingsView};
+use crate::settings::{AppSettings, ImageProviderKind, LlmProviderKind, PublicSettingsView};
 use crate::state::{generate_id, now_epoch_s, AppState};
 
 // ============================================================================
@@ -400,10 +404,16 @@ pub async fn perform_generate_scene_art(
         }
     }
 
-    // 2. Acquire cancellable stream slot (never holds DB lock across async network I/O).
+    // 2. Acquire cancellable stream slot (never holds DB lock across async network/FFI work).
     let (cancel_token, _guard) = state.acquire_stream("scene_art")?;
-    let (png_bytes, mime_type) =
-        fetch_scene_art_png(&cfg, state.secrets.as_ref(), &prompt, cancel_token).await?;
+    let (png_bytes, mime_type) = fetch_scene_art_png(
+        &cfg,
+        state.secrets.as_ref(),
+        &state.paths.models_dir,
+        &prompt,
+        cancel_token,
+    )
+    .await?;
 
     let ts = now_epoch_s();
     let cached = CachedSceneArt {
@@ -1637,6 +1647,8 @@ pub fn perform_delete_mobile_model(state: &AppState, model_id: &str) -> Result<b
 
     // Cancel any active transfer first so file handles are released.
     let _ = perform_cancel_model_download(state, &spec.id);
+    #[cfg(feature = "local-llama")]
+    rpg_llm::clear_cached_local_model();
     let removed = delete_model_files(&state.paths.models_dir, &spec.filename)?;
 
     // Clear `local_model_path` if it pointed to the deleted model.
@@ -1672,13 +1684,13 @@ pub fn perform_activate_local_model(
     };
 
     let mut settings = state.snapshot_settings()?;
+    if settings.local_model_path.as_deref() != Some(file_path.as_str()) {
+        #[cfg(feature = "local-llama")]
+        rpg_llm::clear_cached_local_model();
+    }
     settings.local_model_path = Some(file_path);
     settings.model = spec.id;
-    settings.provider_kind = provider_kind.unwrap_or(if cfg!(any(target_os = "android", target_os = "ios")) {
-        LlmProviderKind::MobileNpu
-    } else {
-        LlmProviderKind::LocalLlamaCpp
-    });
+    settings.provider_kind = provider_kind.unwrap_or(LlmProviderKind::LocalLlamaCpp);
     perform_update_settings(state, settings)
 }
 
@@ -1725,4 +1737,199 @@ pub fn activate_local_model(
     provider_kind: Option<LlmProviderKind>,
 ) -> Result<PublicSettingsView, AppError> {
     perform_activate_local_model(&state, &model_id, provider_kind)
+}
+
+// ============================================================================
+// On-Device Stable Diffusion (`stable-diffusion.cpp`) Model Management
+// ============================================================================
+
+pub fn perform_get_local_image_models_status(
+    state: &AppState,
+    override_ram_gb: Option<u32>,
+) -> Result<LocalImageModelsReport, AppError> {
+    let settings = state.snapshot_settings()?;
+    let native_override = state.mobile_bridge.probe_native_hardware();
+    let hardware =
+        detect_hardware_profile(&state.paths.models_dir, native_override, override_ram_gb);
+    build_local_image_models_report(
+        hardware,
+        &state.paths.models_dir,
+        settings.image_art.local_model_path.as_deref(),
+        settings.image_art.local_taesd_path.as_deref(),
+    )
+}
+
+pub async fn perform_download_local_image_model(
+    state: &AppState,
+    model_id: &str,
+    options: DownloadOptions,
+    emit: Arc<dyn Fn(ModelDownloadEvent) + Send + Sync>,
+) -> Result<DownloadedModelInfo, AppError> {
+    let catalog = load_local_image_model_catalog()?;
+    let spec = find_local_image_model(&catalog, model_id)
+        .ok_or_else(|| AppError::ModelNotFound(model_id.to_string()))?;
+
+    let native_override = state.mobile_bridge.probe_native_hardware();
+    let hardware = detect_hardware_profile(&state.paths.models_dir, native_override, None);
+
+    let stream_key = format!("download_img:{}", spec.id);
+    let (cancel_token, _guard) = state.acquire_stream(&stream_key)?;
+    let dl_spec = spec.to_mobile_download_spec();
+
+    download_model_resumable(
+        &dl_spec,
+        &state.paths.models_dir,
+        hardware.free_disk_mb,
+        &state.mobile_bridge,
+        cancel_token,
+        options,
+        emit,
+    )
+    .await
+}
+
+pub fn perform_cancel_local_image_model_download(
+    state: &AppState,
+    model_id: &str,
+) -> Result<bool, AppError> {
+    let stream_key = format!("download_img:{model_id}");
+    state.cancel_stream(&stream_key)
+}
+
+pub fn perform_delete_local_image_model(
+    state: &AppState,
+    model_id: &str,
+) -> Result<bool, AppError> {
+    let catalog = load_local_image_model_catalog()?;
+    let spec = find_local_image_model(&catalog, model_id)
+        .ok_or_else(|| AppError::ModelNotFound(model_id.to_string()))?;
+
+    let _ = perform_cancel_local_image_model_download(state, &spec.id);
+    let removed = delete_model_files(&state.paths.models_dir, &spec.filename)?;
+
+    let deleted_path = state.paths.models_dir.join(&spec.filename);
+    let mut settings = state.snapshot_settings()?;
+    let mut changed = false;
+    if settings
+        .image_art
+        .local_model_path
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p) == deleted_path)
+    {
+        settings.image_art.local_model_path = None;
+        changed = true;
+    }
+    if settings
+        .image_art
+        .local_taesd_path
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p) == deleted_path)
+    {
+        settings.image_art.local_taesd_path = None;
+        changed = true;
+    }
+    if changed {
+        let _ = perform_update_settings(state, settings);
+    }
+
+    Ok(removed)
+}
+
+pub fn perform_activate_local_image_model(
+    state: &AppState,
+    model_id: &str,
+) -> Result<PublicSettingsView, AppError> {
+    let catalog = load_local_image_model_catalog()?;
+    let spec = find_local_image_model(&catalog, model_id)
+        .ok_or_else(|| AppError::ModelNotFound(model_id.to_string()))?;
+
+    let dl_spec = spec.to_mobile_download_spec();
+    let status = inspect_model_install_status(&state.paths.models_dir, &dl_spec);
+    let ModelInstallStatus::Installed { file_path, .. } = status else {
+        return Err(AppError::Config(format!(
+            "Local image model '{}' is not downloaded yet. Complete the download before activating it.",
+            spec.name
+        )));
+    };
+
+    let mut settings = state.snapshot_settings()?;
+    match spec.kind {
+        LocalImageModelKind::Checkpoint => {
+            settings.image_art.enabled = true;
+            settings.image_art.provider_kind = ImageProviderKind::LocalOnDevice;
+            settings.image_art.local_model_path = Some(file_path);
+            settings.image_art.model = spec.id;
+            settings.image_art.width = spec.recommended_width;
+            settings.image_art.height = spec.recommended_height;
+            settings.image_art.steps = spec.recommended_steps;
+            settings.image_art.cfg_scale = spec.recommended_cfg_scale;
+
+            // Auto-wire TAESD decoder if already downloaded on disk.
+            if settings.image_art.local_taesd_path.is_none() {
+                if let Some(taesd) = catalog
+                    .models
+                    .iter()
+                    .find(|m| m.kind == LocalImageModelKind::Taesd)
+                {
+                    if let ModelInstallStatus::Installed {
+                        file_path: taesd_path,
+                        ..
+                    } = inspect_model_install_status(
+                        &state.paths.models_dir,
+                        &taesd.to_mobile_download_spec(),
+                    ) {
+                        settings.image_art.local_taesd_path = Some(taesd_path);
+                    }
+                }
+            }
+        }
+        LocalImageModelKind::Taesd => {
+            settings.image_art.local_taesd_path = Some(file_path);
+        }
+    }
+    perform_update_settings(state, settings)
+}
+
+#[tauri::command]
+pub fn get_local_image_models_status(
+    state: State<'_, AppState>,
+    override_ram_gb: Option<u32>,
+) -> Result<LocalImageModelsReport, AppError> {
+    perform_get_local_image_models_status(&state, override_ram_gb)
+}
+
+#[tauri::command]
+pub async fn download_local_image_model(
+    state: State<'_, AppState>,
+    model_id: String,
+    on_event: Channel<ModelDownloadEvent>,
+) -> Result<DownloadedModelInfo, AppError> {
+    let emit: Arc<dyn Fn(ModelDownloadEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    perform_download_local_image_model(&state, &model_id, DownloadOptions::default(), emit).await
+}
+
+#[tauri::command]
+pub fn cancel_local_image_model_download(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<bool, AppError> {
+    perform_cancel_local_image_model_download(&state, &model_id)
+}
+
+#[tauri::command]
+pub fn delete_local_image_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<bool, AppError> {
+    perform_delete_local_image_model(&state, &model_id)
+}
+
+#[tauri::command]
+pub fn activate_local_image_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<PublicSettingsView, AppError> {
+    perform_activate_local_image_model(&state, &model_id)
 }

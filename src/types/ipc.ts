@@ -576,7 +576,8 @@ export type ImageProviderKind =
   | 'disabled'
   | 'comfy_ui'
   | 'automatic1111_forge'
-  | 'open_ai_compatible';
+  | 'open_ai_compatible'
+  | 'local_on_device';
 
 export interface ImageArtSettings {
   enabled: boolean;
@@ -591,6 +592,10 @@ export interface ImageArtSettings {
   timeout_secs: number;
   negative_prompt: string;
   auto_generate_on_turn: boolean;
+  local_model_path: string | null;
+  local_taesd_path: string | null;
+  vae_tiling: boolean;
+  evict_llm_before_generation: boolean;
 }
 
 export interface AudioSettings {
@@ -1163,3 +1168,60 @@ export type ModelDownloadEvent =
       data: { model_id: string; downloaded_bytes: number; total_bytes: number | null };
     }
   | { event: 'error'; data: { model_id: string; code: string; message: string } };
+
+// ============================================================================
+// On-Device Stable Diffusion (`stable-diffusion.cpp`) Model Management
+// ============================================================================
+
+export type LocalImageModelKind = 'checkpoint' | 'taesd';
+
+export interface LocalImageModelSpec {
+  id: string;
+  rank: number;
+  kind: LocalImageModelKind;
+  name: string;
+  repo: string;
+  filename: string;
+  download_url: string;
+  format: string;
+  quantization: string;
+  runtime: string;
+  approx_size_mb: number;
+  min_free_disk_mb: number;
+  min_ram_gb: number;
+  recommended_width: number;
+  recommended_height: number;
+  recommended_steps: number;
+  recommended_cfg_scale: number;
+  recommended_sampler: string;
+  sha256: string | null;
+  verify_from_hf_api: boolean;
+  strengths: string;
+}
+
+export interface LocalSdRuntimeStatus {
+  available: boolean;
+  library_name: string;
+  library_path: string | null;
+  backend_info: string | null;
+  abi_version: number | null;
+  hint: string;
+}
+
+export interface LocalImageModelEntry {
+  spec: LocalImageModelSpec;
+  fits_ram: boolean;
+  fits_disk: boolean;
+  install_status: ModelInstallStatus;
+  is_active: boolean;
+}
+
+export interface LocalImageModelsReport {
+  runtime: LocalSdRuntimeStatus;
+  hardware: HardwareProfile;
+  catalog_version: number;
+  catalog_updated_at: string;
+  catalog_notes: string;
+  ram_guidance: string;
+  models: LocalImageModelEntry[];
+}

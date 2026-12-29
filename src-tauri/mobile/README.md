@@ -26,5 +26,19 @@ and **screen keep-awake guards** during resumable GGUF model downloads.
    target exposing `@_cdecl("init_plugin_forge_fable_mobile")`.
 
 3. **Optional On-Device Inference Features:**
-   - Desktop local GGUF stub: `--features local-llama`
+   - Desktop & Android local GGUF LLM (`llama-cpp-2`): `--features local-llama` (enabled by default)
    - Mobile NPU/Metal/Vulkan bridge stub: `--features mobile-npu`
+
+4. **On-Device Offline Scene Art (`stable-diffusion.cpp` isolated shared library):**
+   To avoid `ggml` symbol collisions with `llama-cpp-2`, `stable-diffusion.cpp` is compiled into a
+   separate symbol-isolated dynamic library (`libforge_sd.so` on Android, `forge_sd.dll` on Windows)
+   loaded on demand via `libloading` (`RTLD_LOCAL`) with load-generate-unload semantics.
+   ```powershell
+   # Build Android arm64-v8a libforge_sd.so and install into jniLibs/arm64-v8a/
+   powershell -ExecutionPolicy Bypass -File scripts\build-sd-bridge.ps1 -Target android
+
+   # Optional: also build desktop Windows forge_sd.dll
+   powershell -ExecutionPolicy Bypass -File scripts\build-sd-bridge.ps1 -Target windows
+   ```
+   Then download **SD-Turbo (Q4_0 or Q8_0 GGUF)** and optional **TAESD Fast Tiny VAE** directly in
+   **Settings → Audio & Art → On-Device SD (Offline)** or **Settings → On-Device Models**.

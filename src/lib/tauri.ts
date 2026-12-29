@@ -30,6 +30,8 @@ import type {
   LevelUpRequest,
   LevelUpResponse,
   LlmProviderKind,
+  LocalImageModelSpec,
+  LocalImageModelsReport,
   ManualDiceRollRequest,
   MobileModelSpec,
   ModelDownloadEvent,
@@ -171,6 +173,10 @@ const previewStore = {
       timeout_secs: 90,
       negative_prompt: 'text, watermark, signature, modern UI, blurry, lowres',
       auto_generate_on_turn: false,
+      local_model_path: null,
+      local_taesd_path: null,
+      vae_tiling: true,
+      evict_llm_before_generation: true,
     },
     audio: {
       muted: false,
@@ -1283,6 +1289,86 @@ export const api = {
     previewStore.settings.provider_kind = providerKind ?? 'local_llama_cpp';
     return buildPreviewSettings();
   },
+
+  async getLocalImageModelsStatus(overrideRamGb?: number | null): Promise<LocalImageModelsReport> {
+    if (isTauriRuntime()) {
+      return invoke<LocalImageModelsReport>('get_local_image_models_status', {
+        overrideRamGb: overrideRamGb ?? null,
+      });
+    }
+    return buildPreviewLocalImageModelsReport(overrideRamGb ?? null);
+  },
+
+  async downloadLocalImageModel(
+    modelId: string,
+    onEvent: (event: ModelDownloadEvent) => void,
+  ): Promise<DownloadedModelInfo> {
+    if (isTauriRuntime()) {
+      const channel = new Channel<ModelDownloadEvent>();
+      channel.onmessage = onEvent;
+      return invoke<DownloadedModelInfo>('download_local_image_model', {
+        modelId,
+        onEvent: channel,
+      });
+    }
+    return runPreviewImageModelDownload(modelId, onEvent);
+  },
+
+  async cancelLocalImageModelDownload(modelId: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('cancel_local_image_model_download', { modelId });
+    }
+    const token = previewStore.activeAbort.get(`download_img:${modelId}`);
+    if (token) {
+      token.cancelled = true;
+      return true;
+    }
+    return false;
+  },
+
+  async deleteLocalImageModel(modelId: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('delete_local_image_model', { modelId });
+    }
+    const spec = PREVIEW_IMAGE_MODELS.find((m) => m.id === modelId);
+    const existed = previewStore.modelDownloads.delete(`img:${modelId}`);
+    if (spec) {
+      const virtualPath = `virtual://models/${spec.filename}`;
+      if (previewStore.settings.image_art.local_model_path === virtualPath) {
+        previewStore.settings.image_art.local_model_path = null;
+      }
+      if (previewStore.settings.image_art.local_taesd_path === virtualPath) {
+        previewStore.settings.image_art.local_taesd_path = null;
+      }
+    }
+    return existed;
+  },
+
+  async activateLocalImageModel(modelId: string): Promise<PublicSettingsView> {
+    if (isTauriRuntime()) {
+      return invoke<PublicSettingsView>('activate_local_image_model', { modelId });
+    }
+    const spec = PREVIEW_IMAGE_MODELS.find((m) => m.id === modelId);
+    if (!spec) throw { code: 'model_not_found', message: `Image model '${modelId}' not found.` };
+    const dl = previewStore.modelDownloads.get(`img:${modelId}`);
+    if (!dl || dl.status !== 'installed') {
+      throw { code: 'config_error', message: `Download '${spec.name}' before activating it.` };
+    }
+    const virtualPath = `virtual://models/${spec.filename}`;
+    if (spec.kind === 'checkpoint') {
+      previewStore.settings.image_art.enabled = true;
+      previewStore.settings.image_art.provider_kind = 'local_on_device';
+      previewStore.settings.image_art.local_model_path = virtualPath;
+      previewStore.settings.image_art.model = spec.id;
+      previewStore.settings.image_art.width = spec.recommended_width;
+      previewStore.settings.image_art.height = spec.recommended_height;
+      previewStore.settings.image_art.steps = spec.recommended_steps;
+      previewStore.settings.image_art.cfg_scale = spec.recommended_cfg_scale;
+    } else {
+      previewStore.settings.image_art.local_taesd_path = virtualPath;
+    }
+    return buildPreviewSettings();
+  },
 };
 
 async function runPreviewTurn(
@@ -1819,6 +1905,223 @@ async function runPreviewModelDownload(
     const sha256 =
       spec.sha256 ?? 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
     previewStore.modelDownloads.set(modelId, {
+      status: 'installed',
+      downloadedBytes: totalBytes,
+      totalBytes,
+      sha256,
+    });
+    const info: DownloadedModelInfo = {
+      model_id: spec.id,
+      filename: spec.filename,
+      file_path: `virtual://models/${spec.filename}`,
+      file_size_bytes: totalBytes,
+      sha256,
+      verified: true,
+      resumed_from_bytes: resumedFrom,
+    };
+    onEvent({ event: 'completed', data: info });
+    return info;
+  } finally {
+    previewStore.activeAbort.delete(streamKey);
+  }
+}
+
+const PREVIEW_IMAGE_MODELS: LocalImageModelSpec[] = [
+  {
+    id: 'sd_turbo_q4_0',
+    rank: 1,
+    kind: 'checkpoint',
+    name: 'SD-Turbo (Q4_0 GGUF)',
+    repo: 'samoudi/sd-turbo-gguf',
+    filename: 'sd_turbo_q4_0.gguf',
+    download_url: 'https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf',
+    format: 'gguf',
+    quantization: 'Q4_0',
+    runtime: 'stable_diffusion_cpp',
+    approx_size_mb: 1763,
+    min_free_disk_mb: 2300,
+    min_ram_gb: 8,
+    recommended_width: 512,
+    recommended_height: 384,
+    recommended_steps: 4,
+    recommended_cfg_scale: 1.0,
+    recommended_sampler: 'euler_a',
+    sha256: null,
+    verify_from_hf_api: true,
+    strengths:
+      'Fast 1-4 step distilled diffusion checkpoint quantized for mobile RAM (8GB+ recommended); great with TAESD.',
+  },
+  {
+    id: 'sd_turbo_q8_0',
+    rank: 2,
+    kind: 'checkpoint',
+    name: 'SD-Turbo (Q8_0 GGUF)',
+    repo: 'samoudi/sd-turbo-gguf',
+    filename: 'sd_turbo_q8_0.gguf',
+    download_url: 'https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q8_0.gguf',
+    format: 'gguf',
+    quantization: 'Q8_0',
+    runtime: 'stable_diffusion_cpp',
+    approx_size_mb: 2050,
+    min_free_disk_mb: 2600,
+    min_ram_gb: 12,
+    recommended_width: 512,
+    recommended_height: 384,
+    recommended_steps: 4,
+    recommended_cfg_scale: 1.0,
+    recommended_sampler: 'euler_a',
+    sha256: null,
+    verify_from_hf_api: true,
+    strengths:
+      'Higher-fidelity 8-bit SD-Turbo checkpoint for 12GB+ Android flagships and desktop CPUs/GPUs.',
+  },
+  {
+    id: 'taesd_decoder',
+    rank: 3,
+    kind: 'taesd',
+    name: 'TAESD Fast Tiny VAE Decoder',
+    repo: 'madebyollin/taesd',
+    filename: 'taesd_decoder.safetensors',
+    download_url: 'https://huggingface.co/madebyollin/taesd/resolve/main/taesd_decoder.safetensors',
+    format: 'safetensors',
+    quantization: 'F16',
+    runtime: 'stable_diffusion_cpp',
+    approx_size_mb: 5,
+    min_free_disk_mb: 50,
+    min_ram_gb: 6,
+    recommended_width: 512,
+    recommended_height: 384,
+    recommended_steps: 4,
+    recommended_cfg_scale: 1.0,
+    recommended_sampler: 'euler_a',
+    sha256: null,
+    verify_from_hf_api: true,
+    strengths:
+      '5 MB Tiny AutoEncoder that cuts VAE decode RAM and latency dramatically on Android phones.',
+  },
+];
+
+function buildPreviewLocalImageModelsReport(
+  overrideRamGb: number | null,
+): LocalImageModelsReport {
+  const hwReport = buildPreviewHardwareReport(overrideRamGb);
+  const { hardware } = hwReport;
+  return {
+    runtime: {
+      available: true,
+      library_name: 'libforge_sd.so',
+      library_path: '(browser preview mock runtime)',
+      backend_info: 'stable-diffusion.cpp [preview]',
+      abi_version: 1,
+      hint: 'Browser preview uses simulated offline scene painting. Run on Android/Desktop with libforge_sd bundled for real SD-Turbo inference.',
+    },
+    hardware,
+    catalog_version: 1,
+    catalog_updated_at: '2026-12-29',
+    catalog_notes:
+      'Curated on-device Stable Diffusion checkpoints (GGUF) and optional TAESD fast decoder.',
+    ram_guidance:
+      hardware.total_ram_mb >= 11200
+        ? 'Flagship RAM (12GB+): Supports SD-Turbo Q8_0 or Q4_0 + TAESD smoothly.'
+        : hardware.total_ram_mb >= 7200
+          ? 'Mid-Range RAM (8GB): Recommended SD-Turbo Q4_0 + TAESD (512x384, 4 steps) with LLM eviction enabled.'
+          : 'Tight RAM (<8GB): Local diffusion may trigger Android LMK. Keep LLM eviction & VAE tiling enabled.',
+    models: PREVIEW_IMAGE_MODELS.map((spec) => {
+      const dl = previewStore.modelDownloads.get(`img:${spec.id}`);
+      const virtualPath = `virtual://models/${spec.filename}`;
+      let install_status: ModelInstallStatus = { status: 'not_downloaded' };
+      if (dl?.status === 'installed') {
+        install_status = {
+          status: 'installed',
+          file_path: virtualPath,
+          file_size_bytes: dl.totalBytes,
+          verified_sha256: dl.sha256 ?? null,
+          verified: true,
+        };
+      } else if (dl?.status === 'partial') {
+        install_status = {
+          status: 'partial',
+          downloaded_bytes: dl.downloadedBytes,
+          total_bytes: dl.totalBytes,
+        };
+      }
+      const is_active =
+        spec.kind === 'checkpoint'
+          ? previewStore.settings.image_art.local_model_path === virtualPath
+          : previewStore.settings.image_art.local_taesd_path === virtualPath;
+      return {
+        spec,
+        fits_ram: hardware.total_ram_mb >= Math.max(0, spec.min_ram_gb * 1024 - 900),
+        fits_disk: hardware.free_disk_mb >= spec.min_free_disk_mb,
+        install_status,
+        is_active,
+      };
+    }),
+  };
+}
+
+async function runPreviewImageModelDownload(
+  modelId: string,
+  onEvent: (event: ModelDownloadEvent) => void,
+): Promise<DownloadedModelInfo> {
+  const spec = PREVIEW_IMAGE_MODELS.find((m) => m.id === modelId);
+  if (!spec) throw { code: 'model_not_found', message: `Image model '${modelId}' not found.` };
+  const storeKey = `img:${modelId}`;
+  const totalBytes = spec.approx_size_mb * 1024 * 1024;
+  const existing = previewStore.modelDownloads.get(storeKey);
+  let downloaded = existing?.status === 'partial' ? existing.downloadedBytes : 0;
+  const resumedFrom = downloaded;
+  const streamKey = `download_img:${modelId}`;
+  const token = { cancelled: false };
+  previewStore.activeAbort.set(streamKey, token);
+
+  try {
+    onEvent({
+      event: 'started',
+      data: {
+        model_id: spec.id,
+        filename: spec.filename,
+        resumed_from_bytes: resumedFrom,
+        total_bytes: totalBytes,
+        expected_sha256: spec.sha256,
+      },
+    });
+    const stepBytes = Math.ceil(totalBytes / 6);
+    while (downloaded < totalBytes) {
+      await delay(120);
+      if (token.cancelled) {
+        previewStore.modelDownloads.set(storeKey, {
+          status: 'partial',
+          downloadedBytes: downloaded,
+          totalBytes,
+        });
+        onEvent({
+          event: 'paused',
+          data: { model_id: spec.id, downloaded_bytes: downloaded, total_bytes: totalBytes },
+        });
+        throw { code: 'cancelled', message: 'Download paused by user.' };
+      }
+      downloaded = Math.min(totalBytes, downloaded + stepBytes);
+      previewStore.modelDownloads.set(storeKey, {
+        status: 'partial',
+        downloadedBytes: downloaded,
+        totalBytes,
+      });
+      onEvent({
+        event: 'progress',
+        data: {
+          model_id: spec.id,
+          downloaded_bytes: downloaded,
+          total_bytes: totalBytes,
+          speed_bytes_per_sec: stepBytes * 8,
+          fraction: downloaded / totalBytes,
+        },
+      });
+    }
+    onEvent({ event: 'verifying', data: { model_id: spec.id } });
+    await delay(160);
+    const sha256 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0';
+    previewStore.modelDownloads.set(storeKey, {
       status: 'installed',
       downloadedBytes: totalBytes,
       totalBytes,

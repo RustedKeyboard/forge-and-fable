@@ -8,6 +8,7 @@
     <application
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:largeHeap="true"
         android:theme="@style/Theme.forge_and_fable"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity

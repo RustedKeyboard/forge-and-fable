@@ -2,6 +2,7 @@ pub mod adjudicator;
 pub mod commands;
 pub mod error;
 pub mod hardware_profiler;
+pub mod local_sd;
 pub mod mobile_bridge;
 pub mod model_downloader;
 pub mod paths;
@@ -76,6 +77,11 @@ pub fn run() {
             commands::cancel_model_download,
             commands::delete_mobile_model,
             commands::activate_local_model,
+            commands::get_local_image_models_status,
+            commands::download_local_image_model,
+            commands::cancel_local_image_model_download,
+            commands::delete_local_image_model,
+            commands::activate_local_image_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forge & Fable Tauri application");
@@ -1334,6 +1340,156 @@ mod tests {
         );
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_llama_provider_builds_for_both_local_and_mobile_npu_when_gguf_present() {
+        let (state, dir) = temp_state("local_llama_routing");
+        let fake_gguf = state.paths.models_dir.join("gemma-4-E2B-it-Q4_K_M.gguf");
+        std::fs::write(&fake_gguf, b"GGUF-stub-bytes").unwrap();
+
+        let activated =
+            crate::commands::perform_activate_local_model(&state, "gemma4_e2b_q4km", None)
+                .expect("activating installed model should succeed");
+        assert_eq!(activated.settings.provider_kind, LlmProviderKind::LocalLlamaCpp);
+        assert_eq!(activated.settings.model, "gemma4_e2b_q4km");
+        assert_eq!(
+            activated.settings.local_model_path.as_deref(),
+            Some(fake_gguf.to_string_lossy().as_ref())
+        );
+
+        // LocalLlamaCpp builds a live provider backed by llama.cpp bindings.
+        let provider = activated
+            .settings
+            .build_provider(state.secrets.as_ref())
+            .expect("LocalLlamaCpp provider should construct cleanly");
+        assert_eq!(provider.provider_id(), "local_llama_cpp");
+        assert_eq!(provider.model_name(), "gemma4_e2b_q4km");
+
+        // Legacy saved MobileNpu settings with a verified GGUF also route cleanly to LocalLlamaCpp.
+        let mut legacy_mobile = activated.settings.clone();
+        legacy_mobile.provider_kind = LlmProviderKind::MobileNpu;
+        let mobile_provider = legacy_mobile
+            .build_provider(state.secrets.as_ref())
+            .expect("MobileNpu with GGUF should route to LocalLlamaCpp");
+        assert_eq!(mobile_provider.provider_id(), "local_llama_cpp");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_image_models_catalog_activation_auto_wires_taesd_and_validates_settings() {
+        let (state, dir) = temp_state("local_sd_catalog");
+
+        // Verify RAM fit flags across 6 GB vs 8 GB vs 12 GB tiers.
+        let report_8gb =
+            crate::commands::perform_get_local_image_models_status(&state, Some(8)).unwrap();
+        assert_eq!(report_8gb.models.len(), 3);
+        let q4 = report_8gb
+            .models
+            .iter()
+            .find(|m| m.spec.id == "sd_turbo_q4_0")
+            .unwrap();
+        let q8 = report_8gb
+            .models
+            .iter()
+            .find(|m| m.spec.id == "sd_turbo_q8_0")
+            .unwrap();
+        assert!(q4.fits_ram);
+        assert!(!q8.fits_ram);
+
+        // Install stub checkpoint + TAESD files into models_dir.
+        let ckpt_path = state.paths.models_dir.join("sd_turbo_q4_0.gguf");
+        let taesd_path = state.paths.models_dir.join("taesd_decoder.safetensors");
+        std::fs::write(&ckpt_path, b"GGUF-sd-turbo-stub").unwrap();
+        std::fs::write(&taesd_path, b"SAFETENSORS-taesd-stub").unwrap();
+
+        let activated =
+            crate::commands::perform_activate_local_image_model(&state, "sd_turbo_q4_0")
+                .expect("activating installed SD-Turbo checkpoint should succeed");
+        assert!(activated.settings.image_art.enabled);
+        assert_eq!(
+            activated.settings.image_art.provider_kind,
+            crate::settings::ImageProviderKind::LocalOnDevice
+        );
+        assert_eq!(activated.settings.image_art.model, "sd_turbo_q4_0");
+        assert_eq!(activated.settings.image_art.width, 512);
+        assert_eq!(activated.settings.image_art.height, 384);
+        assert_eq!(activated.settings.image_art.steps, 4);
+        assert_eq!(
+            activated.settings.image_art.local_model_path.as_deref(),
+            Some(ckpt_path.to_string_lossy().as_ref())
+        );
+        // TAESD was already present on disk, so activation auto-wired it.
+        assert_eq!(
+            activated.settings.image_art.local_taesd_path.as_deref(),
+            Some(taesd_path.to_string_lossy().as_ref())
+        );
+
+        // LocalOnDevice does not require an HTTP base_url and supports cfg_scale = 0.0 (SDXS).
+        let mut custom = activated.settings.clone();
+        custom.image_art.base_url = String::new();
+        custom.image_art.cfg_scale = 0.0;
+        custom
+            .image_art
+            .validate()
+            .expect("LocalOnDevice should validate without HTTP base_url and with cfg_scale 0.0");
+
+        // Deleting the checkpoint clears local_model_path cleanly.
+        assert!(
+            crate::commands::perform_delete_local_image_model(&state, "sd_turbo_q4_0").unwrap()
+        );
+        let after_delete = state.snapshot_settings().unwrap();
+        assert!(after_delete.image_art.local_model_path.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_sd_png_encoder_roundtrip_and_validation() {
+        let mut pixels = Vec::with_capacity(4 * 4 * 3);
+        for y in 0u8..4 {
+            for x in 0u8..4 {
+                pixels.push(x * 60);
+                pixels.push(y * 60);
+                pixels.push(180);
+            }
+        }
+        let encoded = crate::local_sd::encode_rgb_to_png(4, 4, 3, &pixels)
+            .expect("RGB PNG encoding should succeed");
+        assert!(encoded.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&encoded));
+        let mut reader = decoder.read_info().expect("encoded PNG must decode cleanly");
+        let mut decoded = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(info.width, 4);
+        assert_eq!(info.height, 4);
+        assert_eq!(&decoded[..info.buffer_size()], pixels.as_slice());
+
+        // Truncated buffer rejected cleanly.
+        assert!(crate::local_sd::encode_rgb_to_png(4, 4, 3, &pixels[..10]).is_err());
+        assert!(crate::local_sd::encode_rgb_to_png(0, 4, 3, &[]).is_err());
+    }
+
+    #[test]
+    fn local_sd_runtime_probe_validates_isolated_dll_when_configured() {
+        let (_state, dir) = temp_state("local_sd_probe");
+        let status = crate::local_sd::probe_local_sd_runtime(&dir);
+        if std::env::var("FORGE_SD_LIB_PATH").is_ok() {
+            assert!(
+                status.available,
+                "expected configured FORGE_SD_LIB_PATH to load cleanly: {}",
+                status.hint
+            );
+            assert_eq!(status.abi_version, Some(crate::local_sd::EXPECTED_SD_ABI_VERSION));
+            assert!(status
+                .backend_info
+                .as_deref()
+                .unwrap_or("")
+                .contains("stable-diffusion.cpp"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

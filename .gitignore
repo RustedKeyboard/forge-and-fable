@@ -34,10 +34,16 @@ exports/
 models/
 cache/
 *.gguf
+*.safetensors
 *.bin
 *.task
 *.litertlm
 *.pte
+
+# Native stable-diffusion.cpp bridge checkout & build trees
+native/sd-bridge/third_party/
+native/sd-bridge/build/
+native/sd-bridge/build-*/
 
 # Secrets, logs & OS junk
 .env

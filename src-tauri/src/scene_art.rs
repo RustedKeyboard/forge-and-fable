@@ -58,6 +58,7 @@ impl SceneArtResponse {
             "comfy_ui" => ImageProviderKind::ComfyUi,
             "automatic1111_forge" => ImageProviderKind::Automatic1111Forge,
             "open_ai_compatible" => ImageProviderKind::OpenAiCompatible,
+            "local_on_device" => ImageProviderKind::LocalOnDevice,
             _ => ImageProviderKind::Disabled,
         };
         Self {
@@ -309,10 +310,11 @@ pub fn compute_prompt_hash(
 }
 
 /// Generates PNG bytes asynchronously via the configured ComfyUI, Automatic1111/Forge,
-/// or BYOK OpenAI-compatible image endpoint.
+/// BYOK OpenAI-compatible image endpoint, or isolated on-device `stable-diffusion.cpp`.
 pub async fn fetch_scene_art_png(
     cfg: &ImageArtSettings,
     secrets: &dyn SecretStore,
+    models_dir: &Path,
     prompt: &str,
     cancel: CancellationToken,
 ) -> Result<(Vec<u8>, String), AppError> {
@@ -322,6 +324,18 @@ pub async fn fetch_scene_art_png(
         ));
     }
     cfg.validate()?;
+
+    if cfg.provider_kind == ImageProviderKind::LocalOnDevice {
+        let seed = derive_seed_from_prompt(prompt) as i64;
+        return crate::local_sd::generate_local_scene_art_png(
+            cfg,
+            models_dir,
+            prompt,
+            seed,
+            cancel,
+        )
+        .await;
+    }
 
     let mut client_builder = Client::builder().timeout(Duration::from_secs(cfg.timeout_secs));
     let trimmed_url = cfg.base_url.trim();
@@ -335,6 +349,7 @@ pub async fn fetch_scene_art_png(
 
     match cfg.provider_kind {
         ImageProviderKind::Disabled => Err(AppError::ImageArt("AI scene art is disabled".into())),
+        ImageProviderKind::LocalOnDevice => unreachable!("handled above"),
         ImageProviderKind::Automatic1111Forge => {
             fetch_a1111_forge(&client, cfg, prompt, cancel).await
         }

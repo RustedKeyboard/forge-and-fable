@@ -26,6 +26,7 @@ import { formatError } from '../../lib/srd';
 import { api } from '../../lib/tauri';
 import { audioEngine } from '../../lib/audioEngine';
 import { MobileModelsPanel } from './MobileModelsPanel';
+import { LocalImageModelsPanel } from './LocalImageModelsPanel';
 
 export type SettingsTab = 'providers' | 'audio_art' | 'mobile_models' | 'backup';
 
@@ -262,6 +263,22 @@ export function SettingsModal({
           height: 448,
         },
       });
+    } else if (kind === 'local_on_device') {
+      setDraft({
+        ...draft,
+        image_art: {
+          ...draft.image_art,
+          enabled: true,
+          provider_kind: 'local_on_device',
+          model: draft.image_art.model || 'sd_turbo_q4_0',
+          width: 512,
+          height: 384,
+          steps: 4,
+          cfg_scale: 1.0,
+          vae_tiling: true,
+          evict_llm_before_generation: true,
+        },
+      });
     } else if (kind === 'comfy_ui') {
       setDraft({
         ...draft,
@@ -482,15 +499,18 @@ export function SettingsModal({
                   </div>
                 )}
 
-                <div>
-                  <label className="text-parchment-400">API Base URL</label>
-                  <input
-                    type="text"
-                    value={draft.base_url}
-                    onChange={(e) => setDraft({ ...draft, base_url: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 font-mono text-parchment-100"
-                  />
-                </div>
+                {(draft.provider_kind === 'ollama' ||
+                  draft.provider_kind === 'open_ai_compatible') && (
+                  <div>
+                    <label className="text-parchment-400">API Base URL</label>
+                    <input
+                      type="text"
+                      value={draft.base_url}
+                      onChange={(e) => setDraft({ ...draft, base_url: e.target.value })}
+                      className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 font-mono text-parchment-100"
+                    />
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div>
@@ -711,6 +731,7 @@ export function SettingsModal({
                     {(
                       [
                         { kind: 'disabled', label: 'Offline Only' },
+                        { kind: 'local_on_device', label: 'On-Device SD (Offline)' },
                         { kind: 'automatic1111_forge', label: 'Local Forge / A1111' },
                         { kind: 'comfy_ui', label: 'Local ComfyUI' },
                         { kind: 'open_ai_compatible', label: 'BYOK OpenAI Images' },
@@ -733,6 +754,63 @@ export function SettingsModal({
 
                   {draft.image_art.enabled && draft.image_art.provider_kind !== 'disabled' && (
                     <div className="space-y-2.5 pt-1">
+                      {draft.image_art.provider_kind === 'local_on_device' ? (
+                        <div className="space-y-2.5">
+                          <LocalImageModelsPanel
+                            onSettingsUpdated={(updated) => {
+                              setView(updated);
+                              setDraft(updated.settings);
+                              onSettingsUpdated(updated);
+                            }}
+                            onStatusMessage={(msg) => setStatus(msg || null)}
+                            onErrorMessage={(msg) => setError(msg || null)}
+                          />
+                          {draft.image_art.local_model_path && (
+                            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 font-mono text-[10px] text-amber-200 break-all">
+                              Active Checkpoint: {draft.image_art.local_model_path}
+                              {draft.image_art.local_taesd_path
+                                ? ` · TAESD: ${draft.image_art.local_taesd_path}`
+                                : ''}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center gap-4">
+                            <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={draft.image_art.evict_llm_before_generation}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    image_art: {
+                                      ...draft.image_art,
+                                      evict_llm_before_generation: e.target.checked,
+                                    },
+                                  })
+                                }
+                                className="accent-amber-500"
+                              />
+                              Evict cached LLM before painting (prevents Android OOM)
+                            </label>
+                            <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={draft.image_art.vae_tiling}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    image_art: {
+                                      ...draft.image_art,
+                                      vae_tiling: e.target.checked,
+                                    },
+                                  })
+                                }
+                                className="accent-amber-500"
+                              />
+                              Tiled VAE decode (lower peak RAM)
+                            </label>
+                          </div>
+                        </div>
+                      ) : (
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                         <div>
                           <label className="text-parchment-400">Image Endpoint Base URL</label>
@@ -770,6 +848,7 @@ export function SettingsModal({
                           />
                         </div>
                       </div>
+                      )}
 
                       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                         <div>
@@ -826,7 +905,7 @@ export function SettingsModal({
                           <label className="text-parchment-400">CFG Scale</label>
                           <input
                             type="number"
-                            min={1}
+                            min={0}
                             max={20}
                             step={0.5}
                             value={draft.image_art.cfg_scale}

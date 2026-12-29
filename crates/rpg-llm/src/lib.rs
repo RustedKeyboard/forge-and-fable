@@ -38,7 +38,7 @@ pub use types::{
 };
 
 #[cfg(feature = "local-llama")]
-pub use providers::{LocalLlamaCpp, LocalLlamaCppConfig};
+pub use providers::{clear_cached_local_model, LocalLlamaCpp, LocalLlamaCppConfig};
 
 #[cfg(feature = "mobile-npu")]
 pub use providers::{MobileNpuBridge, MobileNpuConfig};

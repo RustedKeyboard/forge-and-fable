@@ -22,6 +22,7 @@ import type {
 } from '../../types/ipc';
 import { formatError } from '../../lib/srd';
 import { api } from '../../lib/tauri';
+import { LocalImageModelsPanel } from './LocalImageModelsPanel';
 
 interface MobileModelsPanelProps {
   secretStoreBackend: string;
@@ -423,6 +424,13 @@ export function MobileModelsPanel({
           ))}
         </div>
       )}
+
+      {/* On-Device Scene Art Models (stable-diffusion.cpp) */}
+      <LocalImageModelsPanel
+        onSettingsUpdated={onSettingsUpdated}
+        onStatusMessage={onStatusMessage}
+        onErrorMessage={onErrorMessage}
+      />
 
       <div className="rounded-lg border border-obsidian-800 bg-obsidian-950/60 p-2.5 text-[10px] text-parchment-400 space-y-1">
         <div>

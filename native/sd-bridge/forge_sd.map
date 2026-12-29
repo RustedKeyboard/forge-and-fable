@@ -1,0 +1,9 @@
+FORGE_SD_1.0 {
+  global:
+    forge_sd_abi_version;
+    forge_sd_backend_info;
+    forge_sd_generate;
+    forge_sd_free_result;
+  local:
+    *;
+};
