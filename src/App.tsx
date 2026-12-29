@@ -77,7 +77,9 @@ export function App() {
 
   // Live streaming turn state
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
   const [streamingText, setStreamingText] = useState('');
+  const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
   const [streamingTurnIndex, setStreamingTurnIndex] = useState<number | null>(null);
   const [pendingRoll, setPendingRoll] = useState<PendingRoll | null>(null);
   const [lastEngineNotes, setLastEngineNotes] = useState<string[]>([]);
@@ -272,9 +274,13 @@ export function App() {
       case 'started':
         setStreamingTurnIndex(ev.data.turn_index);
         setStreamingText('');
+        setStreamingStatus(null);
         break;
       case 'narrativeDelta':
         setStreamingText((prev) => prev + ev.data.text);
+        break;
+      case 'status':
+        setStreamingStatus(ev.data.message);
         break;
       case 'adjudicated':
         setLastEngineNotes(ev.data.engine_events);
@@ -313,7 +319,9 @@ export function App() {
     if (!snapshot) return;
     setGlobalError(null);
     setIsStreaming(true);
+    setIsCancelling(false);
     setStreamingText('');
+    setStreamingStatus(null);
     setLastEngineNotes([]);
     setLastRejectedTools([]);
     setLastParseWarning(null);
@@ -351,7 +359,9 @@ export function App() {
       }
     } finally {
       setIsStreaming(false);
+      setIsCancelling(false);
       setStreamingText('');
+      setStreamingStatus(null);
       setStreamingTurnIndex(null);
     }
   }
@@ -360,7 +370,9 @@ export function App() {
     if (!snapshot) return;
     setGlobalError(null);
     setIsStreaming(true);
+    setIsCancelling(false);
     setStreamingText('');
+    setStreamingStatus(null);
     setLastEngineNotes([]);
     setLastRejectedTools([]);
     setLastParseWarning(null);
@@ -383,13 +395,17 @@ export function App() {
       }
     } finally {
       setIsStreaming(false);
+      setIsCancelling(false);
       setStreamingText('');
+      setStreamingStatus(null);
       setStreamingTurnIndex(null);
     }
   }
 
   async function handleCancelGeneration() {
     if (!snapshot) return;
+    setIsCancelling(true);
+    setStreamingStatus('Stopping generation...');
     await api.cancelGeneration(snapshot.state.campaign_id);
   }
 
@@ -710,7 +726,9 @@ export function App() {
                   void api.cancelGeneration('scene_art');
                 }}
                 isStreaming={isStreaming}
+                isCancelling={isCancelling}
                 streamingText={streamingText}
+                streamingStatus={streamingStatus}
                 streamingTurnIndex={streamingTurnIndex}
                 pendingRoll={pendingRoll}
                 lastEngineNotes={lastEngineNotes}

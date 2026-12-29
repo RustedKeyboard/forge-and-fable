@@ -345,7 +345,8 @@ impl AppSettings {
                 }
                 #[cfg(feature = "local-llama")]
                 {
-                    let mut cfg = rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone());
+                    let mut cfg = rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone())
+                        .with_timeout_secs(self.timeout_secs);
                     if let Ok(catalog) = crate::hardware_profiler::load_mobile_model_catalog() {
                         if let Some((_, spec)) =
                             crate::hardware_profiler::find_catalog_model(&catalog, &self.model)
@@ -369,7 +370,8 @@ impl AppSettings {
                     if let Some(ref path_str) = self.local_model_path {
                         if Path::new(path_str).exists() {
                             let mut cfg =
-                                rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone());
+                                rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone())
+                                    .with_timeout_secs(self.timeout_secs);
                             if let Ok(catalog) =
                                 crate::hardware_profiler::load_mobile_model_catalog()
                             {

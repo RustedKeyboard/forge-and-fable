@@ -43,7 +43,9 @@ interface PlayViewProps {
   onGenerateAiArt?: (forceRegenerate?: boolean) => void;
   onCancelAiArt?: () => void;
   isStreaming: boolean;
+  isCancelling?: boolean;
   streamingText: string;
+  streamingStatus?: string | null;
   streamingTurnIndex: number | null;
   pendingRoll: PendingRoll | null;
   lastEngineNotes: string[];
@@ -84,7 +86,9 @@ export function PlayView({
   onGenerateAiArt,
   onCancelAiArt,
   isStreaming,
+  isCancelling = false,
   streamingText,
+  streamingStatus = null,
   streamingTurnIndex,
   pendingRoll,
   lastEngineNotes,
@@ -298,24 +302,27 @@ export function PlayView({
         {/* Live Streaming Card */}
         {isStreaming && (
           <article className="rounded-xl border border-amber-500/40 bg-obsidian-900 p-4 shadow-md space-y-2">
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex items-center justify-between gap-2 text-xs">
               <span className="inline-flex items-center gap-2 font-mono text-amber-300">
                 <span className="h-2 w-2 rounded-full bg-amber-400 animate-ping" />
-                Streaming Turn {streamingTurnIndex ?? campaign.turn_index + 1}...
+                {streamingStatus
+                  ? `Turn ${streamingTurnIndex ?? campaign.turn_index + 1} · ${streamingStatus}`
+                  : `Streaming Turn ${streamingTurnIndex ?? campaign.turn_index + 1}...`}
               </span>
               <button
                 type="button"
+                disabled={isCancelling}
                 onClick={onCancelGeneration}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/50 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-200 transition hover:bg-red-500/25"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/50 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
               >
                 <Square className="h-3 w-3 fill-current" />
-                Stop Generating
+                {isCancelling ? 'Stopping...' : 'Stop Generating'}
               </button>
             </div>
             <div className="narrative-prose whitespace-pre-wrap text-[15px] text-parchment-100">
               {streamingText || (
                 <span className="text-parchment-400 italic">
-                  The Dungeon Master considers your attempt...
+                  {streamingStatus ?? 'The Dungeon Master considers your attempt...'}
                 </span>
               )}
               <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-amber-400 align-middle" />
@@ -634,11 +641,12 @@ export function PlayView({
           {isStreaming ? (
             <button
               type="button"
+              disabled={isCancelling}
               onClick={onCancelGeneration}
-              className="touch-target inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-red-600 px-3.5 sm:px-4 text-sm font-semibold text-white transition hover:bg-red-500"
+              className="touch-target inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-red-600 px-3.5 sm:px-4 text-sm font-semibold text-white transition hover:bg-red-500 disabled:opacity-50"
             >
               <Square className="h-4 w-4 fill-current" />
-              Stop
+              {isCancelling ? 'Stopping...' : 'Stop'}
             </button>
           ) : (
             <button

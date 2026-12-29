@@ -67,6 +67,13 @@ pub fn adjudicate_and_commit_turn(
 
     // 2. Validate and execute each LLM tool call against the authoritative rules engine.
     for (idx, call) in payload.tool_calls.iter().enumerate() {
+        let normalized_tool = call.tool.trim().to_ascii_lowercase();
+        if matches!(
+            normalized_tool.as_str(),
+            "" | "none" | "null" | "noop" | "no_op" | "n/a"
+        ) {
+            continue;
+        }
         let ev_ts = timestamp_epoch_s.saturating_add(idx as i64 + 1);
         match execute_single_tool_call(
             &working_state,

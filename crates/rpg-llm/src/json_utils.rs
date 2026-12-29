@@ -2,11 +2,14 @@ use serde::de::DeserializeOwned;
 
 use crate::error::LlmError;
 use crate::provider::LlmProvider;
+use crate::stream_parser::strip_thinking_blocks;
 use crate::types::{CancellationToken, ChatMessage, CompletionRequest, UsageStats};
 
-/// Strips optional markdown code fences and trims surrounding prose around the outermost JSON object.
-pub(crate) fn extract_json_object(raw: &str) -> &str {
-    let trimmed = raw.trim();
+/// Strips thinking/reasoning blocks, optional markdown code fences, and surrounding prose
+/// around the outermost JSON object.
+pub(crate) fn extract_json_object(raw: &str) -> String {
+    let cleaned = strip_thinking_blocks(raw);
+    let trimmed = cleaned.trim();
     let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
         let after_lang = match rest.find('\n') {
             Some(idx) => &rest[idx + 1..],
@@ -23,10 +26,10 @@ pub(crate) fn extract_json_object(raw: &str) -> &str {
 
     if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
         if start <= end {
-            return &unfenced[start..=end];
+            return unfenced[start..=end].to_string();
         }
     }
-    unfenced
+    unfenced.to_string()
 }
 
 /// Sanitizes arbitrary user text against XML-style tag breakout in structured prompts.
@@ -143,7 +146,7 @@ where
     F: Fn(&T) -> Result<(), String>,
 {
     let candidate = extract_json_object(raw);
-    let parsed: T = serde_json::from_str(candidate)
+    let parsed: T = serde_json::from_str(&candidate)
         .map_err(|err| format!("JSON parse error: {err}"))?;
     validate(&parsed)?;
     Ok(parsed)

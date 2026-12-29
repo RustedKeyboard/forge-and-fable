@@ -713,6 +713,7 @@ export type TurnStreamEvent =
       data: { campaign_id: string; turn_index: number; is_regenerate: boolean };
     }
   | { event: 'narrativeDelta'; data: { text: string } }
+  | { event: 'status'; data: { phase: string; message: string } }
   | {
       event: 'adjudicated';
       data: { engine_events: string[]; rejected_tool_calls: string[] };

@@ -973,7 +973,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge-and-fable"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rand 0.8.8",
  "rusqlite",
@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "rpg-llm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "encoding_rs",

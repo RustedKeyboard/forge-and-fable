@@ -29,8 +29,13 @@ pub use prompt::{
 };
 pub use provider::{LlmProvider, TokenSink};
 pub use providers::{OpenAiCompatible, OpenAiCompatibleConfig};
-pub use stream_parser::{DelimitedStreamParser, FinishedStream, STATE_DELIMITER};
-pub use turn::{execute_turn, TurnExecutionConfig, TurnParseOutcome, TurnResult};
+pub use stream_parser::{
+    strip_thinking_blocks, DelimitedStreamParser, FinishedStream, STATE_DELIMITER,
+};
+pub use turn::{
+    execute_turn, execute_turn_with_status, TurnExecutionConfig, TurnParseOutcome, TurnResult,
+    TurnStatusSink, TurnStreamPhase,
+};
 pub use types::{
     CancellationToken, ChatMessage, ChatRole, CodexUpdateKind, CodexUpdateProposal,
     CompletionRequest, CompletionResponse, LlmToolCall, PendingRoll, PricingRates,
@@ -1262,5 +1267,102 @@ mod tests {
         }
         // Only chunk 0 reached the provider; chunk 1 and reduce were never called.
         assert_eq!(provider.captured_requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn turn_runner_filters_thoughts_and_emits_phase_updates() {
+        let campaign = sample_campaign();
+        let memory = sample_memory();
+        let input = TurnPromptInput::new(&campaign, &memory, "Walk outside");
+
+        let provider = ScriptedMockProvider {
+            stream_chunks: vec![
+                "<think>\n=== LAYER 1: HARD SYSTEM CONTRACT (IMMUTABLE) ===\n".to_string(),
+                "Player intent is \"Walk outside\".\n* DELIMITER: ---STATE_JSON---\n</think>\n\n"
+                    .to_string(),
+                "You push open the frost-rimmed door into swirling snow.\n".to_string(),
+                "---STATE_JSON---\n".to_string(),
+                r#"{"scene":{"biome":"village","time_of_day":"day","weather":"snow","lighting":"arcane_glow","mood":"calm"},"pending_roll":null,"quick_actions":["Scan the lane","Step back inside"],"tool_calls":[],"codex_updates":[],"audio_cue":"none","image_prompt":null}"#.to_string(),
+            ],
+            stream_usage: UsageStats::from_counts(180, 90, Some(270), None, false),
+            repair_responses: Mutex::new(Vec::new()),
+            repair_calls: Arc::new(AtomicUsize::new(0)),
+            chunk_delay: None,
+        };
+
+        let streamed = Arc::new(Mutex::new(String::new()));
+        let streamed_cb = Arc::clone(&streamed);
+        let sink: TokenSink = Arc::new(move |delta| {
+            streamed_cb.lock().unwrap().push_str(delta);
+        });
+
+        let phases = Arc::new(Mutex::new(Vec::<TurnStreamPhase>::new()));
+        let phases_cb = Arc::clone(&phases);
+        let status_sink: TurnStatusSink = Arc::new(move |phase| {
+            phases_cb.lock().unwrap().push(phase);
+        });
+
+        let result = execute_turn_with_status(
+            &provider,
+            &input,
+            TurnExecutionConfig::default(),
+            CancellationToken::new(),
+            Some(sink),
+            Some(status_sink),
+        )
+        .await
+        .expect("turn should succeed cleanly without leaking thoughts");
+
+        assert_eq!(result.outcome, TurnParseOutcome::Parsed);
+        assert_eq!(
+            result.narrative,
+            "You push open the frost-rimmed door into swirling snow."
+        );
+        let ui_text = streamed.lock().unwrap().clone();
+        assert!(!ui_text.contains("LAYER 1"));
+        assert!(!ui_text.contains("Player intent"));
+        assert!(!ui_text.contains("STATE_JSON"));
+        assert_eq!(
+            ui_text,
+            "You push open the frost-rimmed door into swirling snow.\n"
+        );
+
+        let seen_phases = phases.lock().unwrap().clone();
+        assert!(seen_phases.contains(&TurnStreamPhase::Thinking));
+        assert!(seen_phases.contains(&TurnStreamPhase::StreamingNarrative));
+        assert!(seen_phases.contains(&TurnStreamPhase::FinalizingState));
+    }
+
+    #[tokio::test]
+    async fn turn_runner_repair_strips_thought_block_with_braces() {
+        let campaign = sample_campaign();
+        let memory = sample_memory();
+        let input = TurnPromptInput::new(&campaign, &memory, "Inspect the door");
+
+        let provider = ScriptedMockProvider {
+            stream_chunks: vec!["Frost coats the iron latch.".to_string()],
+            stream_usage: UsageStats::from_counts(100, 15, None, None, true),
+            repair_responses: Mutex::new(vec![Ok(CompletionResponse {
+                content: "<think>\nSchema example: {\"wrong\": true}\n</think>\n{\"scene\":{\"biome\":\"village\",\"time_of_day\":\"day\",\"weather\":\"snow\",\"lighting\":\"arcane_glow\",\"mood\":\"calm\"},\"pending_roll\":null,\"quick_actions\":[\"Open door\"],\"tool_calls\":[],\"codex_updates\":[],\"audio_cue\":\"none\",\"image_prompt\":null}"
+                    .to_string(),
+                usage: UsageStats::from_counts(80, 40, None, None, false),
+                finish_reason: Some("stop".to_string()),
+            })]),
+            repair_calls: Arc::new(AtomicUsize::new(0)),
+            chunk_delay: None,
+        };
+
+        let result = execute_turn(
+            &provider,
+            &input,
+            TurnExecutionConfig::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("repair should strip thought braces and succeed");
+
+        assert!(matches!(result.outcome, TurnParseOutcome::Repaired { .. }));
+        assert_eq!(result.state.scene.biome, Biome::Village);
     }
 }

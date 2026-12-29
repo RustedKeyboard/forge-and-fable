@@ -14,12 +14,13 @@ use rpg_core::{
     Skill, Species, TieredMemoryView, WorldChronicle,
 };
 use rpg_llm::{
-    execute_turn, generate_chronicle, generate_entity, suggest_character_flavor,
+    execute_turn_with_status, generate_chronicle, generate_entity, suggest_character_flavor,
     CharacterFlavorConfig, CharacterFlavorRequest, CharacterFlavorResult,
     ChronicleGenerationConfig, ChronicleGenerationRequest, ChronicleProgress,
     ChronicleProgressSink, EntityGenerationConfig, EntityGenerationRequest,
     GeneratedChronicleResult, GeneratedEntityResult, LlmError, LlmProvider, TokenSink,
-    TurnParseOutcome, TurnPromptInput, TurnStatePayload, UsageStats,
+    TurnParseOutcome, TurnPromptInput, TurnStatePayload, TurnStatusSink, TurnStreamPhase,
+    UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -62,6 +63,10 @@ pub enum TurnStreamEvent {
     },
     NarrativeDelta {
         text: String,
+    },
+    Status {
+        phase: String,
+        message: String,
     },
     Adjudicated {
         engine_events: Vec<String>,
@@ -640,12 +645,21 @@ pub async fn run_turn_with_provider(
         });
     });
 
-    let turn_result = match execute_turn(
+    let emit_status = Arc::clone(&emit);
+    let status_sink: TurnStatusSink = Arc::new(move |phase: TurnStreamPhase| {
+        emit_status(TurnStreamEvent::Status {
+            phase: phase.as_str().to_string(),
+            message: phase.default_message().to_string(),
+        });
+    });
+
+    let turn_result = match execute_turn_with_status(
         provider,
         &prompt_input,
         settings.turn_execution_config(),
         cancel_token,
         Some(sink),
+        Some(status_sink),
     )
     .await
     {

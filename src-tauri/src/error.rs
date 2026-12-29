@@ -98,6 +98,7 @@ impl AppError {
                 LlmError::ProviderUnavailable(_) => "llm_provider_unavailable",
                 LlmError::ApiStatus { .. } => "llm_api_status",
                 LlmError::Http(_) => "llm_http_error",
+                LlmError::Timeout(_) => "llm_timeout",
                 _ => "llm_error",
             },
             Self::SecretStore(_) => "secret_store_error",

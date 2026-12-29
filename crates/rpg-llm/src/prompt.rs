@@ -279,6 +279,7 @@ pub fn build_json_repair_messages(
          - mood: calm | mysterious | tense | combat | triumphant | grim\n\
          - audio_cue: none | dice_clatter | sword_clash | spell_cast | door_creak | tavern_cheer | level_up | danger_sting\n\
          - codex_updates[].kind: npc | location | quest\n\
+         - tool_calls[].tool (use [] when no mechanical engine action is needed): roll_skill_check | roll_saving_throw | roll_attack | apply_damage | apply_healing | add_condition | remove_condition | start_combat | advance_combat_turn | end_combat | award_xp | change_gold | update_quest | set_world_flag\n\
          SCHEMA:\n\
          {{\"scene\":{{\"biome\":\"string\",\"time_of_day\":\"string\",\"weather\":\"string\",\"lighting\":\"string\",\"mood\":\"string\"}},\"pending_roll\":null|{{\"stat\":\"string\",\"dc\":10,\"reason\":\"string\"}},\"quick_actions\":[\"2 to 4 short labels\"],\"tool_calls\":[{{\"tool\":\"string\",\"args\":{{}}}}],\"codex_updates\":[{{\"kind\":\"npc|location|quest\",\"name\":\"string\",\"note\":\"string\"}}],\"audio_cue\":\"none\",\"image_prompt\":null}}\n\
          {image_rule}"

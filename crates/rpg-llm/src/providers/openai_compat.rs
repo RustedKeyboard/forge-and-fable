@@ -107,8 +107,18 @@ pub struct OpenAiCompatible {
 impl OpenAiCompatible {
     pub fn new(config: OpenAiCompatibleConfig) -> Result<Self, LlmError> {
         config.validate()?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs))
+        let connect_secs = config.timeout_secs.clamp(5, 20);
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(connect_secs))
+            .timeout(Duration::from_secs(config.timeout_secs));
+        let base_trimmed = config.base_url.trim();
+        if base_trimmed.starts_with("http://127.0.0.1")
+            || base_trimmed.starts_with("http://localhost")
+            || base_trimmed.starts_with("http://[::1]")
+        {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| LlmError::Http(e.to_string()))?;
         Ok(Self { config, client })
@@ -330,7 +340,16 @@ impl LlmProvider for OpenAiCompatible {
 
         let status = response.status();
         if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(LlmError::Cancelled {
+                        partial_narrative: String::new(),
+                        usage: UsageStats::default(),
+                    });
+                }
+                res = response.text() => res.unwrap_or_default(),
+            };
             return Err(LlmError::ApiStatus {
                 status: status.as_u16(),
                 body: err_body,
@@ -343,6 +362,7 @@ impl LlmProvider for OpenAiCompatible {
         let mut finish_reason: Option<String> = None;
         let mut reported_usage: Option<RawUsage> = None;
         let mut done = false;
+        let chunk_idle_timeout = Duration::from_secs(self.config.timeout_secs.clamp(15, 60));
 
         while !done {
             let next_chunk = tokio::select! {
@@ -358,7 +378,17 @@ impl LlmProvider for OpenAiCompatible {
                         usage,
                     });
                 }
-                item = byte_stream.next() => item,
+                timed = tokio::time::timeout(chunk_idle_timeout, byte_stream.next()) => {
+                    match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(LlmError::Timeout(format!(
+                                "SSE stream stalled with no data for {}s",
+                                chunk_idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
             };
 
             let Some(chunk_result) = next_chunk else {

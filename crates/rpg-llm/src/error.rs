@@ -13,6 +13,9 @@ pub enum LlmError {
     #[error("HTTP transport error: {0}")]
     Http(String),
 
+    #[error("LLM request timed out: {0}")]
+    Timeout(String),
+
     #[error("provider returned HTTP {status}: {body}")]
     ApiStatus { status: u16, body: String },
 
