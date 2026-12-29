@@ -1,0 +1,188 @@
+@import "tailwindcss";
+
+@theme {
+  --color-obsidian-950: #0c0b0e;
+  --color-obsidian-900: #131118;
+  --color-obsidian-850: #191621;
+  --color-obsidian-800: #211d2b;
+  --color-obsidian-700: #2e293c;
+  --color-obsidian-600: #433c56;
+
+  --color-parchment-50: #faf6ee;
+  --color-parchment-100: #f2ead9;
+  --color-parchment-200: #dfd2b6;
+  --color-parchment-300: #bfb093;
+  --color-parchment-400: #998a70;
+
+  --color-ember-400: #f59e0b;
+  --color-ember-500: #d97706;
+  --color-ember-600: #b45309;
+
+  --color-crimson-500: #dc2626;
+  --color-crimson-600: #b91c1c;
+
+  --font-serif: "Georgia", "Cambria", "Times New Roman", serif;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overscroll-behavior: none;
+  }
+
+  body {
+    background-color: var(--color-obsidian-950);
+    color: var(--color-parchment-100);
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+}
+
+/* Subtle dark-fantasy scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #131118;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2e293c;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #433c56;
+}
+
+.narrative-prose {
+  font-family: var(--font-serif);
+  line-height: 1.75;
+}
+
+/* Modular Visuals (Sub-Milestone 3C) — Lighting, Mood & Item Shader Animations */
+@keyframes ff-torch-flicker {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+  23% {
+    opacity: 0.86;
+    transform: scale(1.03);
+  }
+  47% {
+    opacity: 0.65;
+    transform: scale(0.98);
+  }
+  71% {
+    opacity: 0.9;
+    transform: scale(1.04);
+  }
+  88% {
+    opacity: 0.74;
+    transform: scale(1.01);
+  }
+}
+
+@keyframes ff-arcane-pulse {
+  0%, 100% {
+    opacity: 0.58;
+    filter: saturate(1);
+  }
+  50% {
+    opacity: 0.92;
+    filter: saturate(1.25);
+  }
+}
+
+@keyframes ff-combat-vignette {
+  0%, 100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+@keyframes ff-sheen-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.55;
+  }
+  50% {
+    transform: translateX(180%) skewX(-22deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(180%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes ff-elemental-breathe {
+  0%, 100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.ff-anim-torch {
+  animation: ff-torch-flicker 3.6s ease-in-out infinite;
+}
+
+.ff-anim-arcane {
+  animation: ff-arcane-pulse 4.4s ease-in-out infinite;
+}
+
+.ff-anim-combat {
+  animation: ff-combat-vignette 2.4s ease-in-out infinite;
+}
+
+.ff-anim-sheen {
+  animation: ff-sheen-sweep 5.2s ease-in-out infinite;
+}
+
+.ff-anim-elemental {
+  animation: ff-elemental-breathe 2.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ff-anim-torch,
+  .ff-anim-arcane,
+  .ff-anim-combat,
+  .ff-anim-sheen,
+  .ff-anim-elemental {
+    animation: none !important;
+  }
+}
+
+/* Mobile Safe-Area & Touch Ergonomics (Milestone 5) */
+.safe-top {
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.safe-x {
+  padding-left: max(0.75rem, env(safe-area-inset-left));
+  padding-right: max(0.75rem, env(safe-area-inset-right));
+}
+
+.touch-target {
+  min-height: 40px;
+  min-width: 40px;
+}

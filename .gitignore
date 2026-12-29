@@ -8,12 +8,18 @@ node_modules/
 dist/
 build/
 .vite/
+*.tsbuildinfo
 
 # Tauri v2 generated schemas & mobile build outputs
 src-tauri/gen/schemas/
 src-tauri/gen/android/.gradle/
 src-tauri/gen/android/app/build/
 src-tauri/gen/apple/DerivedData/
+
+# Android signing secrets
+*.jks
+*.keystore
+keystore.properties
 
 # Local SQLite databases, saves & exports
 *.db

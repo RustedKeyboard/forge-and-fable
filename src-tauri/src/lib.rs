@@ -1,0 +1,1339 @@
+pub mod adjudicator;
+pub mod commands;
+pub mod error;
+pub mod hardware_profiler;
+pub mod mobile_bridge;
+pub mod model_downloader;
+pub mod paths;
+pub mod scene_art;
+pub mod secret_store;
+pub mod settings;
+pub mod state;
+
+use tauri::Manager;
+
+use crate::mobile_bridge::{init_mobile_plugin, MobileBridgeHandle};
+use crate::paths::AppPaths;
+use crate::state::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let mobile_bridge = MobileBridgeHandle::new();
+    let mobile_bridge_for_setup = mobile_bridge.clone();
+
+    tauri::Builder::default()
+        .plugin(init_mobile_plugin(mobile_bridge))
+        .setup(move |app| {
+            let paths = AppPaths::from_tauri_app(app.handle())
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let state = AppState::initialize(paths, mobile_bridge_for_setup)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_settings,
+            commands::update_app_settings,
+            commands::set_provider_api_key,
+            commands::delete_provider_api_key,
+            commands::has_provider_api_key,
+            commands::set_image_api_key,
+            commands::delete_image_api_key,
+            commands::has_image_api_key,
+            commands::get_cached_scene_art,
+            commands::generate_scene_art,
+            commands::get_scene_art_cache_stats,
+            commands::clear_scene_art_cache,
+            commands::list_dm_personas,
+            commands::roll_ability_scores,
+            commands::suggest_character_flavor_cmd,
+            commands::create_campaign,
+            commands::list_campaigns,
+            commands::load_campaign,
+            commands::submit_turn,
+            commands::cancel_generation,
+            commands::rewind_last_turn,
+            commands::regenerate_last_turn,
+            commands::take_rest,
+            commands::level_up_character,
+            commands::roll_dice,
+            commands::advance_combat_turn,
+            commands::end_combat,
+            commands::list_codex,
+            commands::upsert_codex_entry,
+            commands::list_custom_entities,
+            commands::upsert_custom_entity,
+            commands::set_custom_entity_enabled,
+            commands::generate_custom_entity,
+            commands::generate_world_chronicle,
+            commands::list_world_chronicles,
+            commands::save_character_legacy,
+            commands::list_character_legacies,
+            commands::export_campaign_bundle_cmd,
+            commands::import_campaign_bundle_cmd,
+            commands::get_hardware_profile_and_models,
+            commands::download_mobile_model,
+            commands::cancel_model_download,
+            commands::delete_mobile_model,
+            commands::activate_local_model,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Forge & Fable Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use rpg_core::{
+        AbilityMethod, AbilityScores, Class, Difficulty, HpGainMode, LevelUpSpec, RestKind, Skill,
+        Species,
+    };
+    use rpg_llm::{
+        CancellationToken, CompletionRequest, CompletionResponse, LlmError, LlmProvider,
+        PricingRates, TokenSink, UsageStats,
+    };
+
+    use crate::commands::{
+        build_public_settings, perform_create_campaign, perform_export_bundle,
+        perform_import_bundle, perform_level_up, perform_load_campaign,
+        perform_regenerate_with_provider, perform_rewind_last_turn, perform_take_rest,
+        perform_update_settings, run_turn_with_provider, CreateCampaignRequest,
+        CreateCharacterInput, ExportBundleRequest, ImportBundleRequest, ImportStrategyDto,
+        LevelUpRequest, RegenerateTurnRequest, SubmitTurnRequest, TakeRestRequest, TurnStreamEvent,
+    };
+    use crate::error::AppError;
+    use crate::secret_store::{
+        api_key_slot, InMemorySecretStore, MobileKeystoreBoundary, SecretStore,
+    };
+    use crate::settings::{AppSettings, LlmProviderKind};
+    use crate::state::{generate_id, AppState};
+
+    fn temp_state(tag: &str) -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "forge_fable_3a_{tag}_{}",
+            generate_id("dir")
+        ));
+        let state = AppState::new_for_test(dir.clone()).expect("init test state");
+        (state, dir)
+    }
+
+    fn sample_create_campaign(id: &str, difficulty: Difficulty) -> CreateCampaignRequest {
+        let mut skills = BTreeSet::new();
+        skills.insert(Skill::Athletics);
+        skills.insert(Skill::Perception);
+        CreateCampaignRequest {
+            campaign_id: Some(id.to_string()),
+            title: "Emberfall Keep".to_string(),
+            difficulty,
+            persona_id: Some("classic_chronicler".to_string()),
+            persona_sliders: None,
+            custom_persona: None,
+            rng_seed: Some(4242),
+            initial_scene: None,
+            party: vec![CreateCharacterInput {
+                id: Some("pc_1".to_string()),
+                name: "Alden".to_string(),
+                species: Species::Human,
+                class: Class::Fighter,
+                background: "Soldier".to_string(),
+                ability_method: AbilityMethod::StandardArray,
+                abilities: AbilityScores::new(15, 14, 13, 10, 12, 8),
+                skill_proficiencies: skills,
+                starting_items: Vec::new(),
+                equipped_weapon_id: None,
+                equipped_armor_id: None,
+                equipped_shield_id: None,
+            }],
+        }
+    }
+
+    struct MockStreamingProvider {
+        responses: Mutex<Vec<Vec<String>>>,
+        delay: Option<Duration>,
+    }
+
+    impl MockStreamingProvider {
+        fn new(responses: Vec<Vec<String>>, delay: Option<Duration>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+                delay,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for MockStreamingProvider {
+        fn provider_id(&self) -> &str {
+            "mock_3a"
+        }
+
+        fn model_name(&self) -> &str {
+            "mock-model"
+        }
+
+        async fn stream_completion(
+            &self,
+            _request: CompletionRequest,
+            cancel: CancellationToken,
+            on_token: Option<TokenSink>,
+        ) -> Result<CompletionResponse, LlmError> {
+            let chunks = {
+                let mut guard = self.responses.lock().unwrap();
+                if guard.is_empty() {
+                    return Err(LlmError::ProviderUnavailable("no scripted chunks".into()));
+                }
+                guard.remove(0)
+            };
+
+            let mut full = String::new();
+            for chunk in chunks {
+                if let Some(d) = self.delay {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(LlmError::Cancelled {
+                                partial_narrative: full,
+                                usage: UsageStats::from_counts(50, 10, None, None, true),
+                            });
+                        }
+                        _ = tokio::time::sleep(d) => {}
+                    }
+                } else if cancel.is_cancelled() {
+                    return Err(LlmError::Cancelled {
+                        partial_narrative: full,
+                        usage: UsageStats::from_counts(50, 10, None, None, true),
+                    });
+                }
+                full.push_str(&chunk);
+                if let Some(ref sink) = on_token {
+                    sink(&chunk);
+                }
+            }
+
+            Ok(CompletionResponse {
+                content: full,
+                usage: UsageStats::from_counts(
+                    120,
+                    60,
+                    Some(180),
+                    Some(PricingRates::new(1.0, 2.0)),
+                    false,
+                ),
+                finish_reason: Some("stop".to_string()),
+            })
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<CompletionResponse, LlmError> {
+            Err(LlmError::ProviderUnavailable("unused in test".into()))
+        }
+    }
+
+    #[test]
+    fn secret_store_never_leaks_api_key_and_mobile_boundary_delegates() {
+        let (state, dir) = temp_state("secrets");
+        let slot = api_key_slot("default").unwrap();
+        state.secrets.set_secret(&slot, "sk-super-secret-key").unwrap();
+
+        let mut new_settings = AppSettings::default();
+        new_settings.provider_kind = LlmProviderKind::OpenAiCompatible;
+        new_settings.base_url = "https://api.openai.com/v1".to_string();
+        new_settings.model = "gpt-4o-mini".to_string();
+
+        let view = perform_update_settings(&state, new_settings).unwrap();
+        assert!(view.has_api_key);
+        assert_eq!(view.secret_store_backend, "in_memory_test_store");
+
+        // Verify persisted settings.json NEVER contains the raw API key.
+        let persisted_json = std::fs::read_to_string(&state.paths.settings_path).unwrap();
+        assert!(!persisted_json.contains("sk-super-secret-key"));
+
+        // Verify MobileKeystoreBoundary errors cleanly before native plugin attachment,
+        // and works once a native delegate is attached.
+        let mobile = MobileKeystoreBoundary::new();
+        assert!(matches!(
+            mobile.get_secret(&slot),
+            Err(AppError::SecretStoreUnavailable(_))
+        ));
+        mobile
+            .attach_delegate(Arc::new(InMemorySecretStore::new()))
+            .unwrap();
+        mobile.set_secret(&slot, "mobile-key-123").unwrap();
+        assert_eq!(
+            mobile.get_secret(&slot).unwrap().as_deref(),
+            Some("mobile-key-123")
+        );
+        mobile.delete_secret(&slot).unwrap();
+        assert_eq!(mobile.get_secret(&slot).unwrap(), None);
+
+        // Invalid profile ID rejected.
+        assert!(api_key_slot("../bad/key").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streaming_turn_adjudicates_clamped_tools_and_supports_rewind_and_regenerate() {
+        let (state, dir) = temp_state("stream_turn");
+        perform_create_campaign(&state, sample_create_campaign("camp_play", Difficulty::Adventurer))
+            .unwrap();
+
+        let turn1_chunks = vec![
+            "Torchlight flickers along the damp crypt walls.".to_string(),
+            "\n---STATE_JSON---\n".to_string(),
+            r#"{
+                "scene": {
+                    "biome": "crypt",
+                    "time_of_day": "night",
+                    "weather": "dust",
+                    "lighting": "torchlight_flicker",
+                    "mood": "tense"
+                },
+                "pending_roll": null,
+                "quick_actions": ["Inspect sarcophagus", "Draw blade"],
+                "tool_calls": [
+                    {"tool": "change_gold", "args": {"delta": 99999}},
+                    {"tool": "award_xp", "args": {"amount": 5000}},
+                    {"tool": "apply_damage", "args": {"target_id": "pc_1", "amount": 4}},
+                    {"tool": "hack_character_stats", "args": {"str": 30}}
+                ],
+                "codex_updates": [
+                    {"kind": "location", "name": "Sunken Crypt", "note": "Ancient vault beneath Emberfall."}
+                ],
+                "audio_cue": "door_creak",
+                "image_prompt": null
+            }"#
+            .to_string(),
+        ];
+
+        let regen_chunks = vec![
+            "A chill breeze sweeps past the carved archway.".to_string(),
+            "\n---STATE_JSON---\n".to_string(),
+            r#"{
+                "scene": {
+                    "biome": "crypt",
+                    "time_of_day": "night",
+                    "weather": "fog",
+                    "lighting": "torchlight_flicker",
+                    "mood": "mysterious"
+                },
+                "pending_roll": null,
+                "quick_actions": ["Step inside"],
+                "tool_calls": [
+                    {"tool": "award_xp", "args": {"amount": 350}}
+                ],
+                "codex_updates": [],
+                "audio_cue": "none",
+                "image_prompt": null
+            }"#
+            .to_string(),
+        ];
+
+        let provider = MockStreamingProvider::new(vec![turn1_chunks, regen_chunks], None);
+
+        let seen_events = Arc::new(Mutex::new(Vec::<TurnStreamEvent>::new()));
+        let seen_cb = Arc::clone(&seen_events);
+        let emit = Arc::new(move |ev: TurnStreamEvent| {
+            seen_cb.lock().unwrap().push(ev);
+        });
+
+        let committed = run_turn_with_provider(
+            &state,
+            &provider,
+            SubmitTurnRequest {
+                campaign_id: "camp_play".to_string(),
+                player_input: "I descend the crypt stairs.".to_string(),
+                active_character_id: Some("pc_1".to_string()),
+                continuity_chronicle_id: None,
+                dynamic_tone_cue: None,
+            },
+            false,
+            emit.clone(),
+        )
+        .await
+        .expect("turn 1 should succeed");
+
+        // Verify clamped rules enforcement: gold clamped to +500 (15 + 500 = 515), XP clamped to 1000,
+        // HP reduced by 4 (11 -> 7), unknown tool cleanly rejected.
+        assert_eq!(committed.turn_index, 1);
+        assert_eq!(committed.campaign_state.party[0].gold, 515);
+        assert_eq!(committed.campaign_state.party[0].xp, 1000);
+        assert_eq!(committed.campaign_state.party[0].current_hp, 7);
+        assert_eq!(committed.adjudication.rejected_tool_calls.len(), 1);
+        assert_eq!(committed.adjudication.codex_updated_count, 1);
+        assert_eq!(committed.session_usage.total_tokens, 180);
+
+        // Verify streamed deltas never leaked ---STATE_JSON---.
+        {
+            let evs = seen_events.lock().unwrap();
+            let streamed_text: String = evs
+                .iter()
+                .filter_map(|e| match e {
+                    TurnStreamEvent::NarrativeDelta { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(streamed_text.contains("Torchlight flickers"));
+            assert!(!streamed_text.contains("STATE_JSON"));
+        }
+
+        // Regenerate turn 1 -> rewinds turn 1 and replays the original intent with new outcome!
+        let regenerated = perform_regenerate_with_provider(
+            &state,
+            &provider,
+            RegenerateTurnRequest {
+                campaign_id: "camp_play".to_string(),
+                active_character_id: Some("pc_1".to_string()),
+                continuity_chronicle_id: None,
+                dynamic_tone_cue: None,
+            },
+            emit,
+        )
+        .await
+        .expect("regenerate should succeed");
+
+        assert_eq!(regenerated.turn_index, 1);
+        assert_eq!(regenerated.narrative, "A chill breeze sweeps past the carved archway.");
+        assert_eq!(regenerated.campaign_state.party[0].current_hp, 11); // Old damage undone!
+        assert_eq!(regenerated.campaign_state.party[0].gold, 15); // Old gold undone!
+        assert_eq!(regenerated.campaign_state.party[0].xp, 350); // New XP applied!
+
+        // Explicit rewind returns cleanly to turn 0.
+        let rewound = perform_rewind_last_turn(&state, "camp_play").unwrap();
+        assert_eq!(rewound.reverted_to_turn, 0);
+        assert_eq!(rewound.campaign_state.party[0].xp, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_cancellation_aborts_cleanly_via_cancel_stream() {
+        let (state, dir) = temp_state("cancel");
+        perform_create_campaign(&state, sample_create_campaign("camp_cancel", Difficulty::Adventurer))
+            .unwrap();
+
+        let provider = MockStreamingProvider::new(
+            vec![vec![
+                "First clause arrives. ".to_string(),
+                "Second clause arrives. ".to_string(),
+                "Third clause must not stream.".to_string(),
+            ]],
+            Some(Duration::from_millis(30)),
+        );
+
+        let state_arc = Arc::new(state);
+        let state_for_cb = Arc::clone(&state_arc);
+        let emit = Arc::new(move |ev: TurnStreamEvent| {
+            if let TurnStreamEvent::NarrativeDelta { text } = ev {
+                if text.contains("First clause") {
+                    let _ = state_for_cb.cancel_stream("camp_cancel");
+                }
+            }
+        });
+
+        let err = run_turn_with_provider(
+            &state_arc,
+            &provider,
+            SubmitTurnRequest {
+                campaign_id: "camp_cancel".to_string(),
+                player_input: "Charge the gate.".to_string(),
+                active_character_id: None,
+                continuity_chronicle_id: None,
+                dynamic_tone_cue: None,
+            },
+            false,
+            emit,
+        )
+        .await
+        .expect_err("stream should abort on cancel");
+
+        assert_eq!(err.code(), "cancelled");
+
+        // Stream guard must release slot so subsequent turns aren't stuck in StreamBusy.
+        assert!(!state_arc.cancel_stream("camp_cancel").unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ironman_blocks_both_rewind_and_regenerate() {
+        let (state, dir) = temp_state("ironman");
+        perform_create_campaign(&state, sample_create_campaign("camp_iron", Difficulty::Ironman))
+            .unwrap();
+
+        let provider = MockStreamingProvider::new(
+            vec![vec![
+                "No second chances in the Iron Vault.\n---STATE_JSON---\n".to_string(),
+                r#"{"scene":{"biome":"dungeon","time_of_day":"night","weather":"clear","lighting":"torchlight_flicker","mood":"grim"},"quick_actions":["Advance"],"audio_cue":"none"}"#
+                    .to_string(),
+            ]],
+            None,
+        );
+        let noop_emit = Arc::new(|_: TurnStreamEvent| {});
+
+        run_turn_with_provider(
+            &state,
+            &provider,
+            SubmitTurnRequest {
+                campaign_id: "camp_iron".to_string(),
+                player_input: "Enter the vault.".to_string(),
+                active_character_id: None,
+                continuity_chronicle_id: None,
+                dynamic_tone_cue: None,
+            },
+            false,
+            noop_emit.clone(),
+        )
+        .await
+        .unwrap();
+
+        let rewind_err = perform_rewind_last_turn(&state, "camp_iron").unwrap_err();
+        assert_eq!(rewind_err.code(), "ironman_locked");
+
+        let regen_err = perform_regenerate_with_provider(
+            &state,
+            &provider,
+            RegenerateTurnRequest {
+                campaign_id: "camp_iron".to_string(),
+                active_character_id: None,
+                continuity_chronicle_id: None,
+                dynamic_tone_cue: None,
+            },
+            noop_emit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(regen_err.code(), "ironman_locked");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rest_level_up_and_export_import_bundle_roundtrip() {
+        let (state, dir) = temp_state("progression_bundle");
+        perform_create_campaign(&state, sample_create_campaign("camp_prog", Difficulty::Adventurer))
+            .unwrap();
+
+        // Apply damage + XP so rest & level-up are exercised.
+        {
+            let mut store = state.store.lock().unwrap();
+            store
+                .append_event(
+                    "camp_prog",
+                    1,
+                    1000,
+                    rpg_core::GameEventPayload::DamageApplied {
+                        target_id: "pc_1".to_string(),
+                        amount: 6,
+                    },
+                    None,
+                )
+                .unwrap();
+            store
+                .append_event(
+                    "camp_prog",
+                    1,
+                    1001,
+                    rpg_core::GameEventPayload::XpAwarded {
+                        character_id: "pc_1".to_string(),
+                        amount: 350,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Short rest restores HP and spends 1 hit die.
+        let short = perform_take_rest(
+            &state,
+            TakeRestRequest {
+                campaign_id: "camp_prog".to_string(),
+                character_id: Some("pc_1".to_string()),
+                kind: RestKind::ShortRest {
+                    hit_dice_to_spend: 1,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(short.reports.len(), 1);
+        assert_eq!(short.reports[0].1.hit_dice_spent, 1);
+        assert_eq!(short.campaign_state.party[0].hit_dice_remaining, 0);
+
+        // Long rest restores full HP and recovers hit die.
+        let long = perform_take_rest(
+            &state,
+            TakeRestRequest {
+                campaign_id: "camp_prog".to_string(),
+                character_id: None,
+                kind: RestKind::LongRest,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            long.campaign_state.party[0].current_hp,
+            long.campaign_state.party[0].max_hp
+        );
+        assert_eq!(long.campaign_state.party[0].hit_dice_remaining, 1);
+
+        // Level up L1 -> L2.
+        let lvl = perform_level_up(
+            &state,
+            LevelUpRequest {
+                campaign_id: "camp_prog".to_string(),
+                character_id: "pc_1".to_string(),
+                spec: LevelUpSpec {
+                    hp_mode: HpGainMode::FixedAverage,
+                    subclass: None,
+                    asi: None,
+                    milestone_override: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(lvl.report.new_level, 2);
+        assert_eq!(lvl.campaign_state.party[0].level, 2);
+        assert_eq!(lvl.campaign_state.party[0].max_hp, 18);
+
+        // Export bundle to exports_dir and re-import as a cloned campaign.
+        let exported = perform_export_bundle(
+            &state,
+            ExportBundleRequest {
+                campaign_id: "camp_prog".to_string(),
+                write_to_exports_dir: true,
+                output_path: None,
+            },
+        )
+        .unwrap();
+        let written_path = exported.written_path.expect("bundle written to exports dir");
+        assert!(std::path::Path::new(&written_path).exists());
+
+        // FailIfExists rejects duplicate ID.
+        let dup_err = perform_import_bundle(
+            &state,
+            ImportBundleRequest {
+                bundle_json: None,
+                file_path: Some(written_path.clone()),
+                strategy: ImportStrategyDto::FailIfExists,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code(), "campaign_already_exists");
+
+        // CloneWithNewId succeeds and preserves level 2 state.
+        let imported = perform_import_bundle(
+            &state,
+            ImportBundleRequest {
+                bundle_json: None,
+                file_path: Some(written_path),
+                strategy: ImportStrategyDto::CloneWithNewId {
+                    new_campaign_id: "camp_prog_clone".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(imported.imported_campaign_id, "camp_prog_clone");
+        assert_eq!(imported.campaign_state.party[0].level, 2);
+        assert_eq!(imported.campaign_state.party[0].max_hp, 18);
+
+        // Load snapshot + settings view work cleanly.
+        let snap = perform_load_campaign(&state, "camp_prog_clone").unwrap();
+        assert_eq!(snap.state.title, "Emberfall Keep");
+        let pub_settings = build_public_settings(&state).unwrap();
+        assert!(pub_settings.db_path.ends_with("forge_and_fable.sqlite"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scene_art_forge_provider_and_sqlite_prompt_hash_cache_roundtrip() {
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (state, dir) = temp_state("scene_art_forge");
+
+        // 1x1 valid PNG magic header payload.
+        let fake_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&fake_png);
+        let resp_body = format!(r#"{{"images":["{b64_png}"]}}"#);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = AppSettings::default();
+        cfg.image_art.enabled = true;
+        cfg.image_art.provider_kind = crate::settings::ImageProviderKind::Automatic1111Forge;
+        cfg.image_art.base_url = format!("http://{addr}");
+        cfg.image_art.model = "fantasy-v1".to_string();
+        perform_update_settings(&state, cfg).unwrap();
+
+        let scene = rpg_core::SceneDescriptor::default();
+        let req = crate::commands::SceneArtRequest {
+            scene,
+            custom_prompt: Some("Lantern-lit timber tavern".to_string()),
+            force_regenerate: false,
+        };
+
+        // First call hits mock Forge server and writes PNG to SQLite cache.
+        let first = crate::commands::perform_generate_scene_art(&state, req.clone())
+            .await
+            .expect("first generation should succeed");
+        assert!(!first.from_cache);
+        assert!(first.data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(first.byte_len, fake_png.len());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second identical request (even with extra whitespace) hits SQLite cache with 0 network calls!
+        let second = crate::commands::perform_generate_scene_art(
+            &state,
+            crate::commands::SceneArtRequest {
+                scene,
+                custom_prompt: Some("  Lantern-lit   timber tavern  ".to_string()),
+                force_regenerate: false,
+            },
+        )
+        .await
+        .expect("cache hit should succeed");
+        assert!(second.from_cache);
+        assert_eq!(second.prompt_hash, first.prompt_hash);
+        assert_eq!(second.data_url, first.data_url);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Cache stats and clear work cleanly.
+        {
+            let mut cache = state.art_cache.lock().unwrap();
+            let stats = cache.stats().unwrap();
+            assert_eq!(stats.entry_count, 1);
+            assert_eq!(stats.total_bytes as usize, fake_png.len());
+            assert_eq!(cache.clear().unwrap(), 1);
+            assert_eq!(cache.stats().unwrap().entry_count, 0);
+        }
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scene_art_byok_openai_uses_secret_store_and_never_persists_key() {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (state, dir) = temp_state("scene_art_byok");
+        let slot = crate::secret_store::image_api_key_slot("default").unwrap();
+        state.secrets.set_secret(&slot, "sk-img-secret-999").unwrap();
+
+        let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&fake_png);
+        let resp_body = format!(r#"{{"data":[{{"b64_json":"{b64_png}"}}]}}"#);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_auth = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured_auth);
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                *captured_srv.lock().unwrap() = req_text;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = AppSettings::default();
+        cfg.image_art.enabled = true;
+        cfg.image_art.provider_kind = crate::settings::ImageProviderKind::OpenAiCompatible;
+        cfg.image_art.base_url = format!("http://{addr}/v1");
+        cfg.image_art.model = "gpt-image-1".to_string();
+        let pub_view = perform_update_settings(&state, cfg).unwrap();
+        assert!(pub_view.has_image_api_key);
+
+        let persisted = std::fs::read_to_string(&state.paths.settings_path).unwrap();
+        assert!(!persisted.contains("sk-img-secret-999"));
+
+        let res = crate::commands::perform_generate_scene_art(
+            &state,
+            crate::commands::SceneArtRequest {
+                scene: rpg_core::SceneDescriptor::default(),
+                custom_prompt: None,
+                force_regenerate: false,
+            },
+        )
+        .await
+        .expect("BYOK image generation should succeed");
+        assert!(!res.from_cache);
+        assert!(captured_auth
+            .lock()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-img-secret-999"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scene_art_comfyui_workflow_polls_history_and_caches_png() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (state, dir) = temp_state("scene_art_comfy");
+        let fake_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB, 0xCC, 0xDD,
+        ];
+        let png_for_srv = fake_png.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /prompt") {
+                    let body = r#"{"prompt_id":"job_42"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /history/job_42") {
+                    let body = r#"{"job_42":{"outputs":{"9":{"images":[{"filename":"forge_0001.png","subfolder":"","type":"output"}]}}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /view") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_for_srv.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&png_for_srv).await;
+                }
+            }
+        });
+
+        let mut cfg = AppSettings::default();
+        cfg.image_art.enabled = true;
+        cfg.image_art.provider_kind = crate::settings::ImageProviderKind::ComfyUi;
+        cfg.image_art.base_url = format!("http://{addr}");
+        perform_update_settings(&state, cfg).unwrap();
+
+        let scene = rpg_core::SceneDescriptor::default();
+        let first = crate::commands::perform_generate_scene_art(
+            &state,
+            crate::commands::SceneArtRequest {
+                scene,
+                custom_prompt: Some("Torchlit dungeon corridor".to_string()),
+                force_regenerate: false,
+            },
+        )
+        .await
+        .expect("ComfyUI generation should succeed");
+        assert!(!first.from_cache);
+        assert_eq!(first.byte_len, fake_png.len());
+        assert_eq!(
+            first.provider_kind,
+            crate::settings::ImageProviderKind::ComfyUi
+        );
+
+        let cached = crate::commands::perform_get_cached_scene_art(
+            &state,
+            crate::commands::SceneArtRequest {
+                scene,
+                custom_prompt: Some("Torchlit dungeon corridor".to_string()),
+                force_regenerate: false,
+            },
+        )
+        .unwrap()
+        .expect("ComfyUI image should now be cached in SQLite");
+        assert!(cached.from_cache);
+        assert_eq!(cached.data_url, first.data_url);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardware_profiler_loads_preseeded_catalog_normalizes_urls_and_classifies_tiers() {
+        let (state, dir) = temp_state("hw_profiler");
+        let catalog = crate::hardware_profiler::load_mobile_model_catalog()
+            .expect("mobile_models.json should load cleanly");
+        assert_eq!(catalog.schema_version, 1);
+        assert_eq!(catalog.tiers.len(), 3);
+
+        // Verify Markdown-wrapped URLs in pre-seeded mobile_models.json are normalized to clean HTTPS URLs.
+        for tier in &catalog.tiers {
+            assert_eq!(tier.models.len(), 3);
+            for m in &tier.models {
+                assert!(
+                    m.download_url.starts_with("https://huggingface.co/"),
+                    "URL for {} was not normalized: {}",
+                    m.id,
+                    m.download_url
+                );
+                assert!(!m.download_url.contains(']'));
+            }
+        }
+
+        // Verify RAM tier overrides classify into Flagship (16GB), Mid-Range (8GB), Entry (6GB), and Constrained (4GB).
+        let flagship =
+            crate::commands::perform_get_hardware_profile_and_models(&state, Some(16)).unwrap();
+        assert_eq!(flagship.recommended_tier_id, "flagship");
+        assert_eq!(flagship.recommended_models.len(), 3);
+        assert_eq!(flagship.recommended_models[0].spec.id, "qwen3_5_9b_q4km");
+        assert!(flagship.low_ram_warning.is_none());
+
+        let mid =
+            crate::commands::perform_get_hardware_profile_and_models(&state, Some(8)).unwrap();
+        assert_eq!(mid.recommended_tier_id, "mid_range");
+        assert_eq!(mid.recommended_models[0].spec.id, "qwen3_5_4b_q4km");
+        assert_eq!(
+            mid.recommended_models[1].spec.sha256.as_deref(),
+            Some("740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8")
+        );
+
+        let entry =
+            crate::commands::perform_get_hardware_profile_and_models(&state, Some(6)).unwrap();
+        assert_eq!(entry.recommended_tier_id, "entry");
+        assert_eq!(entry.recommended_models[0].spec.id, "qwen3_5_2b_q4km");
+
+        let constrained =
+            crate::commands::perform_get_hardware_profile_and_models(&state, Some(4)).unwrap();
+        assert_eq!(constrained.hardware.detected_tier_id, "constrained");
+        assert_eq!(constrained.recommended_tier_id, "entry");
+        assert!(constrained.low_ram_warning.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_bridge_wires_keystore_secret_store_hardware_override_and_download_guard() {
+        use std::collections::HashMap;
+        use crate::mobile_bridge::{
+            MobileBridgeHandle, MobileDownloadGuardState, MobilePlatformBridge,
+            NativeHardwareSnapshot,
+        };
+
+        struct MockAndroidPlugin {
+            secrets: Mutex<HashMap<String, String>>,
+            guard_events: Mutex<Vec<bool>>,
+        }
+
+        impl MobilePlatformBridge for MockAndroidPlugin {
+            fn bridge_name(&self) -> &'static str {
+                "mock_android_keystore"
+            }
+            fn is_native_mobile(&self) -> bool {
+                true
+            }
+            fn set_native_secret(
+                &self,
+                service: &str,
+                key: &str,
+                value: &str,
+            ) -> Result<(), AppError> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(format!("{service}::{key}"), value.to_string());
+                Ok(())
+            }
+            fn get_native_secret(
+                &self,
+                service: &str,
+                key: &str,
+            ) -> Result<Option<String>, AppError> {
+                Ok(self
+                    .secrets
+                    .lock()
+                    .unwrap()
+                    .get(&format!("{service}::{key}"))
+                    .cloned())
+            }
+            fn delete_native_secret(&self, service: &str, key: &str) -> Result<(), AppError> {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .remove(&format!("{service}::{key}"));
+                Ok(())
+            }
+            fn probe_native_hardware(&self) -> Result<Option<NativeHardwareSnapshot>, AppError> {
+                Ok(Some(NativeHardwareSnapshot {
+                    total_ram_mb: Some(8192),
+                    available_ram_mb: Some(4600),
+                    free_disk_mb: Some(24_000),
+                    total_disk_mb: Some(128_000),
+                    soc_name: Some("Qualcomm Snapdragon 8 Gen 3".to_string()),
+                    accelerator: Some("vulkan".to_string()),
+                    os_version: Some("Android 15 (API 35)".to_string()),
+                    low_memory_device: Some(false),
+                }))
+            }
+            fn set_download_guard(&self, state: &MobileDownloadGuardState) -> Result<(), AppError> {
+                self.guard_events.lock().unwrap().push(state.active);
+                Ok(())
+            }
+        }
+
+        let handle = MobileBridgeHandle::new();
+        let boundary = handle.keystore_boundary();
+        let slot = api_key_slot("default").unwrap();
+
+        // Before attaching native plugin, boundary refuses insecure fallback.
+        assert!(matches!(
+            boundary.get_secret(&slot),
+            Err(AppError::SecretStoreUnavailable(_))
+        ));
+
+        let mock = Arc::new(MockAndroidPlugin {
+            secrets: Mutex::new(HashMap::new()),
+            guard_events: Mutex::new(Vec::new()),
+        });
+        handle.attach_bridge(mock.clone()).unwrap();
+
+        // After attaching native plugin, SecretStore delegates end-to-end.
+        boundary.set_secret(&slot, "sk-mobile-android-key").unwrap();
+        assert_eq!(
+            boundary.get_secret(&slot).unwrap().as_deref(),
+            Some("sk-mobile-android-key")
+        );
+        boundary.delete_secret(&slot).unwrap();
+        assert_eq!(boundary.get_secret(&slot).unwrap(), None);
+
+        // Native hardware probe overrides OS probe.
+        let snap = handle.probe_native_hardware().expect("native hardware snapshot");
+        assert_eq!(snap.soc_name.as_deref(), Some("Qualcomm Snapdragon 8 Gen 3"));
+        assert_eq!(snap.accelerator.as_deref(), Some("vulkan"));
+
+        // Download guard forwards active/inactive transitions.
+        handle.set_download_guard(&MobileDownloadGuardState {
+            model_id: "qwen3_5_4b_q4km".into(),
+            active: true,
+            downloaded_bytes: 0,
+            total_bytes: Some(1000),
+        });
+        assert_eq!(*mock.guard_events.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn resumable_range_downloader_pauses_resumes_resolves_hf_sha256_and_verifies() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::hardware_profiler::{inspect_model_install_status, MobileModelSpec, ModelInstallStatus};
+        use crate::mobile_bridge::MobileBridgeHandle;
+        use crate::model_downloader::{download_model_resumable, DownloadOptions, ModelDownloadEvent};
+
+        let (state, dir) = temp_state("resumable_dl");
+        // Deterministic 128 KB synthetic GGUF payload.
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 31 + 17) % 251) as u8).collect();
+        let expected_sha = {
+            let digest = Sha256::digest(&payload);
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let range_headers_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let range_srv = Arc::clone(&range_headers_seen);
+        let payload_srv = payload.clone();
+        let sha_srv = expected_sha.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET /api/models/testorg/TestModel-GGUF/tree/main") {
+                    let body = format!(
+                        r#"[{{"path":"test-model.gguf","lfs":{{"oid":"{sha_srv}","size":{}}}}}]"#,
+                        payload_srv.len()
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+
+                if first_line.starts_with("GET /models/test-model.gguf") {
+                    let range_hdr = req.lines().find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range:")
+                            .map(|v| v.trim().to_string())
+                    });
+                    range_srv.lock().unwrap().push(range_hdr.clone());
+
+                    let start: usize = range_hdr
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.strip_suffix('-'))
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+
+                    let total = payload_srv.len();
+                    let slice = &payload_srv[start..];
+                    let headers = if start > 0 {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            total - 1,
+                            slice.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    };
+                    if socket.write_all(headers.as_bytes()).await.is_err() {
+                        continue;
+                    }
+                    // Stream in 16 KB chunks with a tiny delay so cancellation mid-stream is deterministic.
+                    for chunk in slice.chunks(16 * 1024) {
+                        if socket.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                }
+            }
+        });
+
+        let spec = MobileModelSpec {
+            id: "test_model_q4".to_string(),
+            rank: 1,
+            name: "Test Model Q4".to_string(),
+            repo: "testorg/TestModel-GGUF".to_string(),
+            filename: "test-model.gguf".to_string(),
+            download_url: format!("http://{addr}/models/test-model.gguf"),
+            format: "gguf".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            runtime: "llama_cpp".to_string(),
+            approx_size_mb: 1,
+            min_free_disk_mb: 1,
+            recommended_ctx: 4096,
+            sha256: None,
+            verify_from_hf_api: true,
+            strengths: "Test fixture".to_string(),
+        };
+
+        let opts = DownloadOptions {
+            hf_api_base_url: format!("http://{addr}"),
+            skip_disk_space_check: true,
+            connect_timeout_secs: 10,
+        };
+        let bridge = MobileBridgeHandle::new();
+
+        // Phase 1: Start download and pause/cancel after first chunks arrive.
+        let cancel1 = CancellationToken::new();
+        let cancel1_cb = cancel1.clone();
+        let events1 = Arc::new(Mutex::new(Vec::<ModelDownloadEvent>::new()));
+        let events1_cb = Arc::clone(&events1);
+
+        let err = download_model_resumable(
+            &spec,
+            &state.paths.models_dir,
+            10_000,
+            &bridge,
+            cancel1,
+            opts.clone(),
+            Arc::new(move |ev| {
+                if let ModelDownloadEvent::Progress {
+                    downloaded_bytes, ..
+                } = &ev
+                {
+                    if *downloaded_bytes > 0 {
+                        cancel1_cb.cancel();
+                    }
+                }
+                events1_cb.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .expect_err("first pass should pause on cancel");
+        assert_eq!(err.code(), "cancelled");
+
+        // Confirm `.part` file exists with partial bytes and status reports Partial.
+        let partial_status = inspect_model_install_status(&state.paths.models_dir, &spec);
+        let partial_bytes = match partial_status {
+            ModelInstallStatus::Partial {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                assert!(downloaded_bytes > 0 && downloaded_bytes < payload.len() as u64);
+                assert_eq!(total_bytes, Some(payload.len() as u64));
+                downloaded_bytes
+            }
+            other => panic!("expected Partial status, got {other:?}"),
+        };
+
+        // Phase 2: Resume download with HTTP Range header, complete, and pass SHA-256 verification!
+        let events2 = Arc::new(Mutex::new(Vec::<ModelDownloadEvent>::new()));
+        let events2_cb = Arc::clone(&events2);
+        let info = download_model_resumable(
+            &spec,
+            &state.paths.models_dir,
+            10_000,
+            &bridge,
+            CancellationToken::new(),
+            opts,
+            Arc::new(move |ev| {
+                events2_cb.lock().unwrap().push(ev);
+            }),
+        )
+        .await
+        .expect("resumed download should complete and verify SHA-256");
+
+        assert_eq!(info.resumed_from_bytes, partial_bytes);
+        assert_eq!(info.file_size_bytes, payload.len() as u64);
+        assert_eq!(info.sha256, expected_sha);
+        assert!(info.verified);
+
+        // Verify the second HTTP request actually sent `Range: bytes=<partial_bytes>-`.
+        {
+            let seen = range_headers_seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0], None);
+            assert_eq!(seen[1].as_deref(), Some(format!("bytes={partial_bytes}-").as_str()));
+        }
+
+        // Verify final file matches payload byte-for-byte and .part is gone.
+        let on_disk = std::fs::read(&info.file_path).unwrap();
+        assert_eq!(on_disk, payload);
+        assert!(matches!(
+            inspect_model_install_status(&state.paths.models_dir, &spec),
+            ModelInstallStatus::Installed { verified: true, .. }
+        ));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resumable_downloader_rejects_corrupt_sha256_and_cleans_part_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::hardware_profiler::{inspect_model_install_status, MobileModelSpec, ModelInstallStatus};
+        use crate::mobile_bridge::MobileBridgeHandle;
+        use crate::model_downloader::{download_model_resumable, DownloadOptions};
+
+        let (state, dir) = temp_state("corrupt_sha");
+        let payload = b"corrupted gguf bytes that fail checksum".to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&payload_srv).await;
+            }
+        });
+
+        let spec = MobileModelSpec {
+            id: "bad_sha_model".to_string(),
+            rank: 1,
+            name: "Bad Hash Model".to_string(),
+            repo: "test/bad".to_string(),
+            filename: "bad.gguf".to_string(),
+            download_url: format!("http://{addr}/bad.gguf"),
+            format: "gguf".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            runtime: "llama_cpp".to_string(),
+            approx_size_mb: 1,
+            min_free_disk_mb: 1,
+            recommended_ctx: 4096,
+            sha256: Some(
+                "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            ),
+            verify_from_hf_api: false,
+            strengths: "Negative test".to_string(),
+        };
+
+        let err = download_model_resumable(
+            &spec,
+            &state.paths.models_dir,
+            10_000,
+            &MobileBridgeHandle::new(),
+            CancellationToken::new(),
+            DownloadOptions {
+                skip_disk_space_check: true,
+                ..Default::default()
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect_err("corrupt hash must fail verification");
+        assert_eq!(err.code(), "checksum_mismatch");
+
+        // Corrupt `.part` file must have been cleaned up and final file must not exist.
+        assert_eq!(
+            inspect_model_install_status(&state.paths.models_dir, &spec),
+            ModelInstallStatus::NotDownloaded
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

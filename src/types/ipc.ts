@@ -1,0 +1,1165 @@
+// Strict 1:1 TypeScript mirrors of rpg-core, rpg-llm, and src-tauri IPC DTOs.
+
+export type Difficulty = 'story' | 'adventurer' | 'heroic' | 'ironman';
+
+export type Ability =
+  | 'strength'
+  | 'dexterity'
+  | 'constitution'
+  | 'intelligence'
+  | 'wisdom'
+  | 'charisma';
+
+export interface AbilityScores {
+  strength: number;
+  dexterity: number;
+  constitution: number;
+  intelligence: number;
+  wisdom: number;
+  charisma: number;
+}
+
+export type AbilityMethod = 'standard_array' | 'point_buy' | 'roll4d6_drop_lowest';
+
+export type Skill =
+  | 'acrobatics'
+  | 'animal_handling'
+  | 'arcana'
+  | 'athletics'
+  | 'deception'
+  | 'history'
+  | 'insight'
+  | 'intimidation'
+  | 'investigation'
+  | 'medicine'
+  | 'nature'
+  | 'perception'
+  | 'performance'
+  | 'persuasion'
+  | 'religion'
+  | 'sleight_of_hand'
+  | 'stealth'
+  | 'survival';
+
+export type Species =
+  | 'human'
+  | 'elf'
+  | 'dwarf'
+  | 'halfling'
+  | 'dragonborn'
+  | 'gnome'
+  | 'half_elf'
+  | 'half_orc'
+  | 'tiefling';
+
+export type Class =
+  | 'barbarian'
+  | 'bard'
+  | 'cleric'
+  | 'druid'
+  | 'fighter'
+  | 'monk'
+  | 'paladin'
+  | 'ranger'
+  | 'rogue'
+  | 'sorcerer'
+  | 'warlock'
+  | 'wizard';
+
+export type Subclass =
+  | 'berserker'
+  | 'college_of_lore'
+  | 'life_domain'
+  | 'circle_of_the_land'
+  | 'champion'
+  | 'way_of_the_open_hand'
+  | 'oath_of_devotion'
+  | 'hunter'
+  | 'thief'
+  | 'draconic_bloodline'
+  | 'the_fiend'
+  | 'school_of_evocation';
+
+export type Condition =
+  | 'prone'
+  | 'poisoned'
+  | 'stunned'
+  | 'concentrating'
+  | 'unconscious';
+
+export type Die = 'd4' | 'd6' | 'd8' | 'd10' | 'd12' | 'd20' | 'd100';
+export type RollMode = 'normal' | 'advantage' | 'disadvantage';
+
+export interface DiceExpr {
+  count: number;
+  die: Die;
+  modifier: number;
+}
+
+export interface RollOutcome {
+  expr: string;
+  rolls: number[];
+  kept: number[];
+  dropped: number[];
+  modifier: number;
+  total: number;
+  is_nat_20: boolean;
+  is_nat_1: boolean;
+}
+
+export interface RolledAbilitySet {
+  scores: [number, number, number, number, number, number];
+  breakdowns: [
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number],
+    [number, number, number, number],
+  ];
+}
+
+export type Biome =
+  | 'tavern'
+  | 'village'
+  | 'forest'
+  | 'dungeon'
+  | 'cavern'
+  | 'ruins'
+  | 'swamp'
+  | 'mountain'
+  | 'plains'
+  | 'castle'
+  | 'crypt'
+  | 'coast';
+
+export type TimeOfDay = 'dawn' | 'day' | 'sunset' | 'night';
+export type Weather = 'clear' | 'fog' | 'rain' | 'storm' | 'snow' | 'embers' | 'dust';
+export type Lighting =
+  | 'daylight'
+  | 'torchlight_flicker'
+  | 'moonlight'
+  | 'arcane_glow'
+  | 'pitch_dark';
+export type Mood = 'calm' | 'mysterious' | 'tense' | 'combat' | 'triumphant' | 'grim';
+export type AudioCue =
+  | 'none'
+  | 'dice_clatter'
+  | 'sword_clash'
+  | 'spell_cast'
+  | 'door_creak'
+  | 'tavern_cheer'
+  | 'level_up'
+  | 'danger_sting';
+
+export interface SceneDescriptor {
+  biome: Biome;
+  time_of_day: TimeOfDay;
+  weather: Weather;
+  lighting: Lighting;
+  mood: Mood;
+}
+
+export type ItemRarity = 'common' | 'uncommon' | 'rare' | 'very_rare' | 'legendary';
+export type ElementalAffinity =
+  | 'none'
+  | 'fire'
+  | 'frost'
+  | 'lightning'
+  | 'necrotic'
+  | 'radiant'
+  | 'poison'
+  | 'arcane';
+export type MaterialFinish =
+  | 'iron'
+  | 'steel'
+  | 'silver'
+  | 'obsidian'
+  | 'mithral'
+  | 'gold'
+  | 'bone'
+  | 'wood'
+  | 'leather';
+export type WeaponCategory =
+  | 'simple_melee'
+  | 'simple_ranged'
+  | 'martial_melee'
+  | 'martial_ranged';
+export type BladeStyle =
+  | 'straight'
+  | 'curved'
+  | 'greataxe'
+  | 'warhammer'
+  | 'dagger'
+  | 'spear'
+  | 'bow'
+  | 'staff';
+export type GuardStyle = 'simple_cross' | 'ornate' | 'ring' | 'basket' | 'none';
+export type HiltStyle =
+  | 'leather_wrapped'
+  | 'wire_bound'
+  | 'bone_grip'
+  | 'runed_wood'
+  | 'gilded';
+export type ArmorCategory = 'light' | 'medium' | 'heavy' | 'shield';
+export type ArmorTrim = 'plain' | 'studded' | 'plate_fluted' | 'runic' | 'spiked' | 'cloaked';
+
+export interface ItemVisualSpec {
+  rarity: ItemRarity;
+  material: MaterialFinish;
+  elemental: ElementalAffinity;
+  blade: BladeStyle | null;
+  guard: GuardStyle | null;
+  hilt: HiltStyle | null;
+  armor_trim: ArmorTrim | null;
+}
+
+export type ItemKind =
+  | {
+      type: 'weapon';
+      category: WeaponCategory;
+      damage: DiceExpr;
+      finesse: boolean;
+      ranged: boolean;
+      versatile_damage: DiceExpr | null;
+      magic_bonus: number;
+    }
+  | {
+      type: 'armor';
+      category: ArmorCategory;
+      base_ac: number;
+      stealth_disadvantage: boolean;
+      min_strength: number | null;
+      magic_bonus: number;
+    }
+  | {
+      type: 'consumable';
+      heal_dice: DiceExpr | null;
+      charges: number;
+    }
+  | {
+      type: 'gear';
+    };
+
+export interface Item {
+  id: string;
+  name: string;
+  weight_lb: number;
+  value_gp: number;
+  kind: ItemKind;
+  visual: ItemVisualSpec;
+}
+
+export interface SpellSlots {
+  max: [number, number, number];
+  current: [number, number, number];
+}
+
+export interface DeathSaves {
+  successes: number;
+  failures: number;
+}
+
+export interface CharacterSheet {
+  id: string;
+  name: string;
+  species: Species;
+  class: Class;
+  subclass: Subclass | null;
+  background: string;
+  level: number;
+  xp: number;
+  ability_method: AbilityMethod;
+  abilities: AbilityScores;
+  skill_proficiencies: Skill[];
+  save_proficiencies: Ability[];
+  max_hp: number;
+  current_hp: number;
+  temp_hp: number;
+  hit_dice_total: number;
+  hit_dice_remaining: number;
+  speed_ft: number;
+  spell_slots: SpellSlots;
+  death_saves: DeathSaves;
+  conditions: Condition[];
+  gold: number;
+  equipped_weapon_id: string | null;
+  equipped_armor_id: string | null;
+  equipped_shield_id: string | null;
+  inventory: Item[];
+}
+
+export type Verbosity = 'concise' | 'balanced' | 'detailed';
+export type Lethality = 'forgiving' | 'balanced' | 'brutal';
+export type Pacing = 'plot_driven' | 'reactive' | 'sandbox';
+
+export interface DmPersona {
+  id: string;
+  name: string;
+  style_prompt: string;
+  verbosity: Verbosity;
+  lethality: Lethality;
+  humor: number;
+  pacing: Pacing;
+  narration_rules: string[];
+}
+
+export interface PersonaSliders {
+  verbosity?: Verbosity | null;
+  lethality?: Lethality | null;
+  humor?: number | null;
+  pacing?: Pacing | null;
+}
+
+export type ChallengeRating =
+  | 'cr0'
+  | 'cr1_8'
+  | 'cr1_4'
+  | 'cr1_2'
+  | 'cr1'
+  | 'cr2'
+  | 'cr3'
+  | 'cr4'
+  | 'cr5'
+  | 'cr6'
+  | 'cr7'
+  | 'cr8'
+  | 'cr9'
+  | 'cr10';
+
+export type CombatantKind = 'player' | 'ally' | 'enemy';
+
+export interface ActionEconomy {
+  action_available: boolean;
+  bonus_action_available: boolean;
+  reaction_available: boolean;
+  movement_remaining_ft: number;
+}
+
+export interface Combatant {
+  id: string;
+  name: string;
+  kind: CombatantKind;
+  initiative: number;
+  dex_score: number;
+  max_hp: number;
+  current_hp: number;
+  temp_hp: number;
+  ac: number;
+  speed_ft: number;
+  conditions: Condition[];
+  economy: ActionEconomy;
+  death_saves: DeathSaves;
+  is_dead: boolean;
+  cr: ChallengeRating | null;
+}
+
+export interface CombatState {
+  round: number;
+  turn_index: number;
+  combatants: Combatant[];
+}
+
+export type GameMode =
+  | { mode: 'exploration' }
+  | ({ mode: 'combat' } & CombatState);
+
+export interface CampaignRecord {
+  id: string;
+  title: string;
+  difficulty: Difficulty;
+  persona: DmPersona;
+  rng_seed: number;
+  current_turn: number;
+  archived: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CampaignState {
+  campaign_id: string;
+  title: string;
+  difficulty: Difficulty;
+  persona: DmPersona;
+  rng_seed: number;
+  turn_index: number;
+  last_active_seq: number;
+  party: CharacterSheet[];
+  mode: GameMode;
+  current_scene: SceneDescriptor;
+  last_audio_cue: AudioCue;
+  last_quick_actions: string[];
+  active_quests: string[];
+  completed_quests: string[];
+  world_flags: Record<string, unknown>;
+  permadeath_triggered: boolean;
+}
+
+export type RestKind =
+  | { kind: 'short_rest'; hit_dice_to_spend: number }
+  | { kind: 'long_rest' };
+
+export interface RestReport {
+  kind: RestKind;
+  hp_restored: number;
+  hit_dice_spent: number;
+  hit_dice_recovered: number;
+  spell_slots_restored: boolean;
+  conditions_cleared: Condition[];
+}
+
+export type HpGainMode = 'fixed_average' | 'rolled';
+
+export type AbilityImprovement =
+  | { mode: 'single_plus_two'; ability: Ability }
+  | { mode: 'split_plus_one'; first: Ability; second: Ability };
+
+export interface LevelUpSpec {
+  hp_mode: HpGainMode;
+  subclass: Subclass | null;
+  asi: AbilityImprovement | null;
+  milestone_override: boolean;
+}
+
+export interface LevelUpReport {
+  old_level: number;
+  new_level: number;
+  hp_gained: number;
+  new_max_hp: number;
+  new_proficiency_bonus: number;
+  subclass_selected: Subclass | null;
+  asi_applied: AbilityImprovement | null;
+}
+
+export type GameEventPayload =
+  | {
+      type: 'campaign_created';
+      title: string;
+      difficulty: Difficulty;
+      persona: DmPersona;
+      rng_seed: number;
+      initial_party: CharacterSheet[];
+      initial_scene: SceneDescriptor;
+    }
+  | {
+      type: 'turn_narrative';
+      player_intent: string;
+      narrative: string;
+      scene: SceneDescriptor;
+      audio_cue: AudioCue;
+      quick_actions: string[];
+    }
+  | {
+      type: 'dice_rolled';
+      actor_id: string;
+      label: string;
+      outcome: RollOutcome;
+    }
+  | {
+      type: 'combat_started';
+      combatants: Combatant[];
+    }
+  | { type: 'combat_turn_advanced' }
+  | { type: 'damage_applied'; target_id: string; amount: number }
+  | { type: 'healing_applied'; target_id: string; amount: number }
+  | { type: 'condition_changed'; target_id: string; condition: Condition; added: boolean }
+  | { type: 'combat_ended' }
+  | { type: 'item_transferred'; character_id: string; item: Item; added: boolean }
+  | { type: 'gold_changed'; character_id: string; delta: number }
+  | { type: 'xp_awarded'; character_id: string; amount: number }
+  | {
+      type: 'rest_taken';
+      character_id: string;
+      kind: RestKind;
+      hp_restored: number;
+      hit_dice_spent: number;
+      hit_dice_recovered: number;
+      spell_slots_restored: boolean;
+      conditions_cleared: Condition[];
+    }
+  | {
+      type: 'character_leveled_up';
+      character_id: string;
+      new_level: number;
+      hp_gained: number;
+      subclass: Subclass | null;
+      asi: AbilityImprovement | null;
+    }
+  | { type: 'world_flag_set'; key: string; value: unknown }
+  | { type: 'quest_updated'; quest: string; completed: boolean }
+  | {
+      type: 'turn_rewound';
+      reverted_turn_index: number;
+      restored_to_seq: number;
+      restored_turn_index: number;
+    };
+
+export interface GameEvent {
+  id: number;
+  campaign_id: string;
+  seq: number;
+  turn_index: number;
+  timestamp_epoch_s: number;
+  event_type: string;
+  payload: GameEventPayload;
+  narrative_text: string | null;
+}
+
+export type CodexCategory =
+  | 'npc'
+  | 'location'
+  | 'faction'
+  | 'quest'
+  | 'lore'
+  | 'item'
+  | 'monster';
+
+export interface CodexEntry {
+  id: string;
+  campaign_id: string;
+  category: CodexCategory;
+  name: string;
+  summary: string;
+  tags: string[];
+  status: string;
+  first_seen_turn: number;
+  last_updated_turn: number;
+  metadata: Record<string, unknown>;
+}
+
+export interface RollingSummary {
+  id: string;
+  campaign_id: string;
+  from_turn: number;
+  to_turn: number;
+  summary_text: string;
+  token_estimate: number;
+  created_at: number;
+}
+
+export interface HotTurnEntry {
+  seq: number;
+  turn_index: number;
+  event_type: string;
+  summary: string;
+  narrative_text: string | null;
+}
+
+export interface TieredMemoryView {
+  hot_window_turns: number;
+  hot_events: HotTurnEntry[];
+  warm_summaries: RollingSummary[];
+  cold_codex: CodexEntry[];
+  estimated_tokens: number;
+}
+
+export interface PricingRates {
+  input_usd_per_million: number;
+  output_usd_per_million: number;
+}
+
+export interface UsageStats {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number | null;
+  usage_estimated: boolean;
+}
+
+export type LlmProviderKind =
+  | 'open_ai_compatible'
+  | 'ollama'
+  | 'local_llama_cpp'
+  | 'mobile_npu';
+
+export type ImageProviderKind =
+  | 'disabled'
+  | 'comfy_ui'
+  | 'automatic1111_forge'
+  | 'open_ai_compatible';
+
+export interface ImageArtSettings {
+  enabled: boolean;
+  provider_kind: ImageProviderKind;
+  profile_id: string;
+  base_url: string;
+  model: string;
+  width: number;
+  height: number;
+  steps: number;
+  cfg_scale: number;
+  timeout_secs: number;
+  negative_prompt: string;
+  auto_generate_on_turn: boolean;
+}
+
+export interface AudioSettings {
+  muted: boolean;
+  master_volume: number;
+  ambience_volume: number;
+  sfx_volume: number;
+  dice_3d_enabled: boolean;
+}
+
+export interface AppSettings {
+  provider_kind: LlmProviderKind;
+  profile_id: string;
+  base_url: string;
+  model: string;
+  timeout_secs: number;
+  temperature: number;
+  max_tokens: number;
+  repair_max_tokens: number;
+  enable_json_repair: boolean;
+  pricing: PricingRates | null;
+  graphics_modular: boolean;
+  hot_window_turns: number;
+  local_model_path: string | null;
+  image_art: ImageArtSettings;
+  audio: AudioSettings;
+}
+
+export interface PublicSettingsView {
+  settings: AppSettings;
+  has_api_key: boolean;
+  has_image_api_key: boolean;
+  secret_store_backend: string;
+  db_path: string;
+  exports_dir: string;
+  models_dir: string;
+}
+
+export interface SceneArtRequest {
+  scene: SceneDescriptor;
+  custom_prompt?: string | null;
+  force_regenerate?: boolean;
+}
+
+export interface SceneArtResponse {
+  prompt_hash: string;
+  prompt: string;
+  data_url: string;
+  from_cache: boolean;
+  provider_kind: ImageProviderKind;
+  width: number;
+  height: number;
+  byte_len: number;
+}
+
+export interface SceneArtCacheStats {
+  entry_count: number;
+  total_bytes: number;
+}
+
+export interface PendingRoll {
+  stat: string;
+  dc: number;
+  reason: string;
+}
+
+export interface LlmToolCall {
+  tool: string;
+  args: Record<string, unknown>;
+}
+
+export interface CodexUpdateProposal {
+  kind: 'npc' | 'location' | 'quest';
+  name: string;
+  note: string;
+}
+
+export interface TurnStatePayload {
+  scene: SceneDescriptor;
+  pending_roll: PendingRoll | null;
+  quick_actions: string[];
+  tool_calls: LlmToolCall[];
+  codex_updates: CodexUpdateProposal[];
+  audio_cue: AudioCue;
+  image_prompt: string | null;
+}
+
+export type TurnParseStatus =
+  | { kind: 'parsed' }
+  | { kind: 'repaired'; initial_error: string }
+  | { kind: 'raw_narrative_fallback'; initial_error: string; repair_error: string };
+
+export interface AdjudicationSummary {
+  engine_events: string[];
+  rejected_tool_calls: string[];
+  committed_event_count: number;
+  codex_updated_count: number;
+}
+
+export interface CommittedTurnResponse {
+  campaign_state: CampaignState;
+  turn_index: number;
+  narrative: string;
+  state_payload: TurnStatePayload;
+  parse_status: TurnParseStatus;
+  repair_attempted: boolean;
+  adjudication: AdjudicationSummary;
+  turn_usage: UsageStats;
+  session_usage: UsageStats;
+}
+
+export type TurnStreamEvent =
+  | {
+      event: 'started';
+      data: { campaign_id: string; turn_index: number; is_regenerate: boolean };
+    }
+  | { event: 'narrativeDelta'; data: { text: string } }
+  | {
+      event: 'adjudicated';
+      data: { engine_events: string[]; rejected_tool_calls: string[] };
+    }
+  | { event: 'completed'; data: CommittedTurnResponse }
+  | { event: 'cancelled'; data: { partial_narrative: string; usage: UsageStats } }
+  | { event: 'error'; data: { code: string; message: string } };
+
+export interface CampaignSnapshotResponse {
+  state: CampaignState;
+  events: GameEvent[];
+  codex: CodexEntry[];
+  tiered_memory: TieredMemoryView;
+  session_usage: UsageStats;
+}
+
+export interface CreateCharacterInput {
+  id?: string | null;
+  name: string;
+  species: Species;
+  class: Class;
+  background: string;
+  ability_method: AbilityMethod;
+  abilities: AbilityScores;
+  skill_proficiencies: Skill[];
+  starting_items: Item[];
+  equipped_weapon_id: string | null;
+  equipped_armor_id: string | null;
+  equipped_shield_id: string | null;
+}
+
+export interface CreateCampaignRequest {
+  campaign_id?: string | null;
+  title: string;
+  difficulty: Difficulty;
+  persona_id?: string | null;
+  persona_sliders?: PersonaSliders | null;
+  custom_persona?: DmPersona | null;
+  rng_seed?: number | null;
+  initial_scene?: SceneDescriptor | null;
+  party: CreateCharacterInput[];
+}
+
+export interface SubmitTurnRequest {
+  campaign_id: string;
+  player_input: string;
+  active_character_id?: string | null;
+  continuity_chronicle_id?: string | null;
+  dynamic_tone_cue?: string | null;
+}
+
+export interface RegenerateTurnRequest {
+  campaign_id: string;
+  active_character_id?: string | null;
+  continuity_chronicle_id?: string | null;
+  dynamic_tone_cue?: string | null;
+}
+
+export interface RewindResponse {
+  campaign_state: CampaignState;
+  reverted_to_turn: number;
+}
+
+export interface TakeRestRequest {
+  campaign_id: string;
+  character_id?: string | null;
+  kind: RestKind;
+}
+
+export interface TakeRestResponse {
+  campaign_state: CampaignState;
+  reports: Array<[string, RestReport]>;
+}
+
+export interface LevelUpRequest {
+  campaign_id: string;
+  character_id: string;
+  spec: LevelUpSpec;
+}
+
+export interface LevelUpResponse {
+  campaign_state: CampaignState;
+  report: LevelUpReport;
+}
+
+export interface ManualDiceRollRequest {
+  campaign_id?: string | null;
+  actor_id?: string | null;
+  label?: string | null;
+  expr: string;
+  mode?: RollMode | null;
+  seed?: number | null;
+}
+
+export interface CharacterFlavorRequest {
+  species: Species;
+  class: Class;
+  background: string;
+  name_hint?: string | null;
+  tone_hint?: string | null;
+  campaign_setting?: string | null;
+  seed: number;
+}
+
+export interface CharacterFlavorSuggestion {
+  names: string[];
+  backstory: string;
+  personality_traits: string[];
+  ideal: string;
+  bond: string;
+  flaw: string;
+  appearance_hook: string;
+}
+
+export interface CharacterFlavorResult {
+  suggestion: CharacterFlavorSuggestion;
+  used_offline_fallback: boolean;
+  fallback_reason: string | null;
+  usage: UsageStats;
+}
+
+export type EntityKind = 'monster' | 'npc' | 'boss' | 'companion';
+
+export interface CustomEntity {
+  id: string;
+  name: string;
+  kind: EntityKind;
+  cr: ChallengeRating;
+  ac: number;
+  max_hp: number;
+  attack_bonus: number;
+  dpr: number;
+  save_dc: number;
+  traits: string[];
+  lore: string;
+  biomes: Biome[];
+  tags: string[];
+  visual_hint: string | null;
+  enabled_for_encounters: boolean;
+  source_campaign_id: string | null;
+  created_at: number;
+}
+
+export interface EncounterPoolFilter {
+  biome?: Biome | null;
+  max_cr?: ChallengeRating | null;
+  kind?: EntityKind | null;
+  enabled_only: boolean;
+}
+
+export interface ClampedEntityStats {
+  ac: number;
+  max_hp: number;
+  attack_bonus: number;
+  dpr: number;
+  save_dc: number;
+  was_clamped: boolean;
+  clamped_fields: string[];
+}
+
+export type EncounterTier =
+  | 'trivial'
+  | 'easy'
+  | 'medium'
+  | 'hard'
+  | 'deadly'
+  | 'over_budget';
+
+export interface EncounterEvaluation {
+  raw_xp: number;
+  count_multiplier: number;
+  adjusted_xp: number;
+  tier: EncounterTier;
+  within_budget: boolean;
+}
+
+export interface GenerateEntityIpcRequest {
+  id?: string | null;
+  concept: string;
+  kind: EntityKind;
+  target_cr: ChallengeRating;
+  preferred_biomes: Biome[];
+  campaign_id?: string | null;
+  enabled_for_encounters: boolean;
+  party_levels?: number[] | null;
+  difficulty?: Difficulty | null;
+  persist: boolean;
+}
+
+export interface GeneratedEntityResult {
+  entity: CustomEntity;
+  clamp_report: ClampedEntityStats;
+  encounter_evaluation: EncounterEvaluation | null;
+  repair_attempted: boolean;
+  usage: UsageStats;
+}
+
+export type ChronicleStage =
+  | { stage: 'chunking' }
+  | {
+      stage: 'mapping_chunk';
+      chunk_index: number;
+      total_chunks: number;
+      from_turn: number;
+      to_turn: number;
+    }
+  | { stage: 'reducing'; total_beats: number }
+  | { stage: 'completed' };
+
+export interface ChronicleProgress {
+  stage: ChronicleStage;
+  fraction: number;
+  message: string;
+}
+
+export interface ChronicleChunkBeats {
+  chunk_index: number;
+  from_turn: number;
+  to_turn: number;
+  key_events: string[];
+  npc_fates: string[];
+  world_changes: string[];
+  unresolved_hooks: string[];
+  notable_hero_fates: string[];
+}
+
+export interface ContinuitySeed {
+  era_summary: string;
+  major_factions: string[];
+  world_changes: string[];
+  notable_npcs: string[];
+  unresolved_hooks: string[];
+  fallen_or_retired_heroes: string[];
+}
+
+export interface WorldChronicle {
+  id: string;
+  campaign_id: string;
+  campaign_title: string;
+  difficulty: Difficulty;
+  total_turns: number;
+  epilogue_markdown: string;
+  continuity_seed_json: ContinuitySeed | Record<string, unknown>;
+  created_at: number;
+}
+
+export interface GenerateChronicleIpcRequest {
+  campaign_id: string;
+  chronicle_id?: string | null;
+  config?: {
+    chunk_token_budget: number;
+    continuity_seed_max_tokens: number;
+    map_temperature: number | null;
+    reduce_temperature: number | null;
+    map_max_tokens: number | null;
+    reduce_max_tokens: number | null;
+    max_repair_attempts: number;
+  } | null;
+  persist: boolean;
+}
+
+export interface GeneratedChronicleResult {
+  chronicle: WorldChronicle;
+  continuity_seed: ContinuitySeed;
+  continuity_seed_tokens: number;
+  seed_was_trimmed: boolean;
+  mapped_chunks: ChronicleChunkBeats[];
+  usage: UsageStats;
+}
+
+export type ChronicleStreamEvent =
+  | { event: 'progress'; data: ChronicleProgress }
+  | { event: 'completed'; data: GeneratedChronicleResult }
+  | { event: 'cancelled'; data: { usage: UsageStats } }
+  | { event: 'error'; data: { code: string; message: string } };
+
+export type LegacyOutcome = 'active' | 'retired' | 'fallen' | 'ascended';
+
+export interface CharacterLegacy {
+  id: string;
+  source_campaign_id: string | null;
+  character_name: string;
+  species: Species;
+  class: Class;
+  subclass: Subclass | null;
+  final_level: number;
+  outcome: LegacyOutcome;
+  deeds_summary: string;
+  signature_items: Item[];
+  sheet_snapshot: CharacterSheet;
+  created_at: number;
+}
+
+export interface SaveLegacyRequest {
+  id?: string | null;
+  campaign_id: string;
+  character_id: string;
+  outcome: LegacyOutcome;
+  deeds_summary: string;
+  signature_items: Item[];
+}
+
+export interface ExportBundleRequest {
+  campaign_id: string;
+  write_to_exports_dir: boolean;
+  output_path?: string | null;
+}
+
+export interface ExportBundleResponse {
+  campaign_id: string;
+  bundle_json: string;
+  written_path: string | null;
+}
+
+export type ImportStrategyDto =
+  | { mode: 'fail_if_exists' }
+  | { mode: 'clone_with_new_id'; new_campaign_id: string };
+
+export interface ImportBundleRequest {
+  bundle_json?: string | null;
+  file_path?: string | null;
+  strategy: ImportStrategyDto;
+}
+
+export interface ImportBundleResponse {
+  imported_campaign_id: string;
+  campaign_state: CampaignState;
+}
+
+export interface AppErrorPayload {
+  code: string;
+  message: string;
+}
+
+// ============================================================================
+// Milestone 5: Hardware Profiler & Resumable On-Device Model Downloader
+// ============================================================================
+
+export interface MobileModelSpec {
+  id: string;
+  rank: number;
+  name: string;
+  repo: string;
+  filename: string;
+  download_url: string;
+  format: string;
+  quantization: string;
+  runtime: string;
+  approx_size_mb: number;
+  min_free_disk_mb: number;
+  recommended_ctx: number;
+  sha256: string | null;
+  verify_from_hf_api: boolean;
+  strengths: string;
+}
+
+export type ModelInstallStatus =
+  | { status: 'not_downloaded' }
+  | { status: 'partial'; downloaded_bytes: number; total_bytes: number | null }
+  | {
+      status: 'installed';
+      file_path: string;
+      file_size_bytes: number;
+      verified_sha256: string | null;
+      verified: boolean;
+    };
+
+export interface HardwareProfile {
+  platform: string;
+  arch: string;
+  is_mobile: boolean;
+  soc_or_cpu: string;
+  cpu_cores: number;
+  total_ram_mb: number;
+  available_ram_mb: number;
+  free_disk_mb: number;
+  total_disk_mb: number;
+  models_dir: string;
+  recommended_accelerator: string;
+  os_version: string | null;
+  low_memory_device: boolean;
+  detected_tier_id: string;
+  ram_overridden: boolean;
+}
+
+export interface RecommendedModelEntry {
+  spec: MobileModelSpec;
+  tier_id: string;
+  fits_ram: boolean;
+  fits_disk: boolean;
+  install_status: ModelInstallStatus;
+  is_active_local_model: boolean;
+}
+
+export interface EnrichedTierView {
+  id: string;
+  label: string;
+  min_ram_gb: number;
+  recommended_ram_budget_pct: number;
+  complexity_note: string;
+  is_recommended_for_device: boolean;
+  models: RecommendedModelEntry[];
+}
+
+export interface HardwareRecommendationReport {
+  hardware: HardwareProfile;
+  catalog_version: number;
+  catalog_updated_at: string;
+  catalog_notes: string;
+  recommended_tier_id: string;
+  recommended_tier_label: string;
+  complexity_note: string;
+  low_ram_warning: string | null;
+  recommended_models: RecommendedModelEntry[];
+  all_tiers: EnrichedTierView[];
+}
+
+export interface DownloadedModelInfo {
+  model_id: string;
+  filename: string;
+  file_path: string;
+  file_size_bytes: number;
+  sha256: string;
+  verified: boolean;
+  resumed_from_bytes: number;
+}
+
+export type ModelDownloadEvent =
+  | {
+      event: 'started';
+      data: {
+        model_id: string;
+        filename: string;
+        resumed_from_bytes: number;
+        total_bytes: number | null;
+        expected_sha256: string | null;
+      };
+    }
+  | {
+      event: 'progress';
+      data: {
+        model_id: string;
+        downloaded_bytes: number;
+        total_bytes: number | null;
+        speed_bytes_per_sec: number;
+        fraction: number | null;
+      };
+    }
+  | { event: 'verifying'; data: { model_id: string } }
+  | { event: 'completed'; data: DownloadedModelInfo }
+  | {
+      event: 'paused';
+      data: { model_id: string; downloaded_bytes: number; total_bytes: number | null };
+    }
+  | { event: 'error'; data: { model_id: string; code: string; message: string } };

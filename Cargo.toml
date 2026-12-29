@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rpg-core",
     "crates/rpg-llm",
+    "src-tauri",
 ]
 
 [workspace.package]

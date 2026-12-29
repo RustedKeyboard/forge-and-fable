@@ -1,0 +1,166 @@
+package com.forgeandfable.app
+
+import android.app.Activity
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
+import android.os.StatFs
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import android.view.WindowManager
+import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+@InvokeArg
+class SetSecretArgs {
+    var service: String = "com.forgeandfable.app"
+    var key: String = ""
+    var value: String = ""
+}
+
+@InvokeArg
+class KeyArgs {
+    var service: String = "com.forgeandfable.app"
+    var key: String = ""
+}
+
+@InvokeArg
+class DownloadGuardArgs {
+    var modelId: String = ""
+    var active: Boolean = false
+    var downloadedBytes: Long = 0
+    var totalBytes: Long? = null
+}
+
+/**
+ * Tauri v2 Android native plugin for Forge & Fable (Milestone 5).
+ *
+ * Bridges:
+ *  1. SecretStore -> AndroidKeyStore (AES-256-GCM hardware-backed key wrapping SharedPreferences)
+ *  2. Hardware Profiler -> ActivityManager RAM, Build.SOC_MODEL, StatFs free disk space
+ *  3. Model Downloader -> Screen keep-awake guard during active chunked Range transfers
+ */
+@TauriPlugin
+class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) {
+    private val keyAlias = "forge_and_fable_secret_master_key_v1"
+    private val prefsName = "forge_and_fable_encrypted_secrets"
+
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = ks.getKey(keyAlias, null) as? SecretKey
+        if (existing != null) return existing
+
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    private fun storageKey(service: String, key: String): String = "$service::$key"
+
+    @Command
+    fun setSecret(invoke: Invoke) {
+        val args = invoke.parseArgs(SetSecretArgs::class.java)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(args.value.toByteArray(Charsets.UTF_8))
+        val encoded = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+
+        val prefs = activity.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        prefs.edit().putString(storageKey(args.service, args.key), encoded).apply()
+        invoke.resolve(JSObject().put("ok", true))
+    }
+
+    @Command
+    fun getSecret(invoke: Invoke) {
+        val args = invoke.parseArgs(KeyArgs::class.java)
+        val prefs = activity.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val encoded = prefs.getString(storageKey(args.service, args.key), null)
+        if (encoded == null) {
+            invoke.resolve(JSObject().put("value", null))
+            return
+        }
+        val parts = encoded.split(":", limit = 2)
+        if (parts.size != 2) {
+            invoke.reject("corrupt encrypted secret entry")
+            return
+        }
+        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+        val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+        val plaintext = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        invoke.resolve(JSObject().put("value", plaintext))
+    }
+
+    @Command
+    fun deleteSecret(invoke: Invoke) {
+        val args = invoke.parseArgs(KeyArgs::class.java)
+        val prefs = activity.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        prefs.edit().remove(storageKey(args.service, args.key)).apply()
+        invoke.resolve(JSObject().put("ok", true))
+    }
+
+    @Command
+    fun getDeviceHardwareInfo(invoke: Invoke) {
+        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+
+        val stat = StatFs(activity.filesDir.absolutePath)
+        val freeMb = stat.availableBytes / (1024L * 1024L)
+        val totalDiskMb = stat.totalBytes / (1024L * 1024L)
+
+        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Build.SOC_MODEL.isNotBlank()) {
+            "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}".trim()
+        } else {
+            "${Build.HARDWARE} (${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"})"
+        }
+
+        val hasVulkan = activity.packageManager.hasSystemFeature("android.hardware.vulkan.version")
+        val accelerator = if (hasVulkan) "vulkan" else "nnapi"
+
+        val out = JSObject()
+        out.put("totalRamMb", memInfo.totalMem / (1024L * 1024L))
+        out.put("availableRamMb", memInfo.availMem / (1024L * 1024L))
+        out.put("freeDiskMb", freeMb)
+        out.put("totalDiskMb", totalDiskMb)
+        out.put("socName", socName)
+        out.put("accelerator", accelerator)
+        out.put("osVersion", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        out.put("lowMemoryDevice", am.isLowRamDevice)
+        invoke.resolve(out)
+    }
+
+    @Command
+    fun setDownloadGuard(invoke: Invoke) {
+        val args = invoke.parseArgs(DownloadGuardArgs::class.java)
+        activity.runOnUiThread {
+            if (args.active) {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+        invoke.resolve(JSObject().put("ok", true))
+    }
+}
