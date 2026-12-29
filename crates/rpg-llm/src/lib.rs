@@ -1365,4 +1365,137 @@ mod tests {
         assert!(matches!(result.outcome, TurnParseOutcome::Repaired { .. }));
         assert_eq!(result.state.scene.biome, Biome::Village);
     }
+
+    #[tokio::test]
+    async fn turn_runner_hides_dash_fenced_json_and_normalizes_character_codex_kind() {
+        let campaign = sample_campaign();
+        let memory = sample_memory();
+        let input = TurnPromptInput::new(&campaign, &memory, "Knock on Gareth's cabin door.");
+
+        let repair_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ScriptedMockProvider {
+            stream_chunks: vec![
+                "You find yourself in front of Gareth Hawthorne's modest dwelling.\n\n".to_string(),
+                "--\n```json\n{\n".to_string(),
+                "  \"scene\": {\"biome\": \"village\", \"time_of_day\": \"day\", \"weather\": \"snow\", \"lighting\": \"arcane_glow\", \"mood\": \"calm\"},\n".to_string(),
+                "  \"pending_roll\": null,\n".to_string(),
+                "  \"quick_actions\": [\"Open door\", \"Greet Gareth\"],\n".to_string(),
+                "  \"tool_calls\": [],\n".to_string(),
+                "  \"codex_updates\": [{\"kind\": \"character\", \"name\": \"Gareth Hawthorne\", \"note\": \"Quiet woodsman.\"}],\n".to_string(),
+                "  \"audio_cue\": \"wind\",\n".to_string(),
+                "  \"image_prompt\": null\n}\n```".to_string(),
+            ],
+            stream_usage: UsageStats::from_counts(180, 95, Some(275), None, false),
+            repair_responses: Mutex::new(Vec::new()),
+            repair_calls: Arc::clone(&repair_calls),
+            chunk_delay: None,
+        };
+
+        let streamed = Arc::new(Mutex::new(String::new()));
+        let streamed_cb = Arc::clone(&streamed);
+        let sink: TokenSink = Arc::new(move |delta| {
+            streamed_cb.lock().unwrap().push_str(delta);
+        });
+
+        let result = execute_turn(
+            &provider,
+            &input,
+            TurnExecutionConfig::default(),
+            CancellationToken::new(),
+            Some(sink),
+        )
+        .await
+        .expect("turn should parse cleanly without repair");
+
+        assert_eq!(result.outcome, TurnParseOutcome::Parsed);
+        assert!(!result.repair_attempted);
+        assert_eq!(repair_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            result.narrative,
+            "You find yourself in front of Gareth Hawthorne's modest dwelling."
+        );
+        assert_eq!(result.state.scene.biome, Biome::Village);
+        assert_eq!(result.state.codex_updates.len(), 1);
+        assert_eq!(result.state.codex_updates[0].kind, CodexUpdateKind::Npc);
+        assert_eq!(result.state.audio_cue, AudioCue::None);
+
+        let ui_text = streamed.lock().unwrap().clone();
+        assert!(!ui_text.contains("--"));
+        assert!(!ui_text.contains("```"));
+        assert!(!ui_text.contains("\"scene\""));
+    }
+
+    #[tokio::test]
+    async fn turn_runner_preserves_narrative_and_skips_repair_on_primary_timeout() {
+        struct TimedOutProvider {
+            repair_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for TimedOutProvider {
+            fn provider_id(&self) -> &str {
+                "timed_out_mock"
+            }
+            fn model_name(&self) -> &str {
+                "mock-local"
+            }
+            async fn stream_completion(
+                &self,
+                _request: CompletionRequest,
+                _cancel: CancellationToken,
+                on_token: Option<TokenSink>,
+            ) -> Result<CompletionResponse, LlmError> {
+                let chunks = [
+                    "The snow swirls around Gareth's cabin.\n\n",
+                    "--\n```json\n{\"scene\":{\"biome\":\"village\"},\"audio_c",
+                ];
+                let mut content = String::new();
+                for c in chunks {
+                    content.push_str(c);
+                    if let Some(ref sink) = on_token {
+                        sink(c);
+                    }
+                }
+                Ok(CompletionResponse {
+                    content,
+                    usage: UsageStats::from_counts(200, 120, None, None, false),
+                    finish_reason: Some("timeout".to_string()),
+                })
+            }
+            async fn complete(
+                &self,
+                _request: CompletionRequest,
+                _cancel: CancellationToken,
+            ) -> Result<CompletionResponse, LlmError> {
+                self.repair_calls.fetch_add(1, Ordering::SeqCst);
+                Err(LlmError::Timeout("should not run repair after timeout".into()))
+            }
+        }
+
+        let campaign = sample_campaign();
+        let memory = sample_memory();
+        let input = TurnPromptInput::new(&campaign, &memory, "Knock on door.");
+        let repair_calls = Arc::new(AtomicUsize::new(0));
+        let provider = TimedOutProvider {
+            repair_calls: Arc::clone(&repair_calls),
+        };
+
+        let result = execute_turn(
+            &provider,
+            &input,
+            TurnExecutionConfig::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("timed-out turn with narrative should commit safely instead of failing");
+
+        assert_eq!(repair_calls.load(Ordering::SeqCst), 0);
+        assert!(!result.repair_attempted);
+        assert_eq!(result.narrative, "The snow swirls around Gareth's cabin.");
+        assert!(matches!(
+            result.outcome,
+            TurnParseOutcome::RawNarrativeFallback { .. }
+        ));
+    }
 }

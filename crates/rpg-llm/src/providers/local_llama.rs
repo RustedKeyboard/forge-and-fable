@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
 use crate::provider::{LlmProvider, TokenSink};
-use crate::stream_parser::STATE_DELIMITER;
+use crate::stream_parser::find_state_json_start;
 use crate::types::{
     CancellationToken, ChatMessage, ChatRole, CompletionRequest, CompletionResponse, UsageStats,
 };
@@ -582,15 +582,18 @@ impl JsonCompletionTracker {
             piece
         } else {
             self.pending_delim.push_str(piece);
-            if let Some(idx) = find_line_start_delim(&self.pending_delim, self.at_line_start) {
+            if let Some((_cut, json_start)) =
+                find_state_json_start(&self.pending_delim, self.at_line_start)
+            {
                 self.active = true;
-                let after = self.pending_delim[idx + STATE_DELIMITER.len()..].to_string();
+                let after = self.pending_delim[json_start..].to_string();
                 self.pending_delim.clear();
                 return (self.scan_json_braces(&after), None);
             }
-            // Keep only a small tail to catch split `---STATE_JSON---` without unbounded growth.
-            if self.pending_delim.len() > 32 {
-                let mut drop_len = self.pending_delim.len() - 32;
+            // Keep a bounded tail to catch split delimiters (`---STATE_JSON---`, `--\n```json`,
+            // or bare `{\n  "scene":`) without unbounded growth.
+            if self.pending_delim.len() > 96 {
+                let mut drop_len = self.pending_delim.len() - 96;
                 while !self.pending_delim.is_char_boundary(drop_len) {
                     drop_len -= 1;
                 }
@@ -641,29 +644,6 @@ impl JsonCompletionTracker {
         }
         false
     }
-}
-
-fn find_line_start_delim(haystack: &str, initial_at_line_start: bool) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = haystack[from..].find(STATE_DELIMITER) {
-        let idx = from + rel;
-        let ok = match haystack[..idx].rfind('\n') {
-            Some(nl) => haystack[nl + 1..idx]
-                .bytes()
-                .all(|b| b == b' ' || b == b'\t' || b == b'\r'),
-            None => {
-                initial_at_line_start
-                    && haystack[..idx]
-                        .bytes()
-                        .all(|b| b == b' ' || b == b'\t' || b == b'\r')
-            }
-        };
-        if ok {
-            return Some(idx);
-        }
-        from = idx + STATE_DELIMITER.len();
-    }
-    None
 }
 
 fn ends_with_stop_sequence(text: &str) -> Option<&'static str> {
@@ -833,6 +813,13 @@ fn run_blocking_inference(
             });
         }
         if Instant::now() >= deadline {
+            // If we already streamed narrative prose on a normal turn, preserve it cleanly
+            // with `finish_reason = "timeout"` instead of throwing an error that erases
+            // everything the player just watched generate.
+            if generated_tokens > 0 && !full_output.trim().is_empty() && !request.json_mode {
+                finish_reason = Some("timeout".to_string());
+                break;
+            }
             return Err(LlmError::Timeout(format!(
                 "local generation timed out after {timeout_secs}s ({generated_tokens} tokens generated)"
             )));
@@ -1080,5 +1067,19 @@ mod tests {
             }
         }
         assert_eq!(forced, Some("</think>\n\n"));
+    }
+
+    #[test]
+    fn json_completion_tracker_stops_after_dash_and_markdown_json_fence() {
+        let mut tracker = JsonCompletionTracker::new(false);
+        assert_eq!(
+            tracker.observe_piece("Cold air nips at your cloak.\n\n--\n```json\n"),
+            (false, None)
+        );
+        assert_eq!(
+            tracker.observe_piece("{\"scene\":{\"biome\":\"village\"},\"audio_cue\":\"none\""),
+            (false, None)
+        );
+        assert_eq!(tracker.observe_piece("}"), (true, None));
     }
 }

@@ -14,7 +14,7 @@ ABSOLUTE RULES:
    - PART 1: In-character narrative prose (no meta commentary, no JSON, no markdown code blocks).
    - DELIMITER: On its own line, output exactly:
      ---STATE_JSON---
-   - PART 2: One valid, minified or clean JSON object matching the schema below. Output NOTHING after the final `}`.
+   - PART 2: One valid, compact single-line JSON object matching the schema below (NO markdown code fences like ```json, NO extra indentation). Output NOTHING after the final `}`.
 
 ALLOWED tool_calls (use `"tool_calls": []` when no mechanical engine action is needed; NEVER invent other tool names like `none` or `look_around`):
 - roll_skill_check, roll_saving_throw, roll_attack, apply_damage, apply_healing, add_condition, remove_condition, start_combat, advance_combat_turn, end_combat, award_xp, change_gold, update_quest, set_world_flag

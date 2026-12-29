@@ -240,14 +240,18 @@ pub async fn execute_turn_with_status(
         None => "missing ---STATE_JSON--- delimiter or empty JSON block".to_string(),
     };
 
-    if !config.enable_json_repair || narrative.trim().is_empty() {
+    let timed_out_primary = finish_reason.as_deref() == Some("timeout");
+    if !config.enable_json_repair || narrative.trim().is_empty() || timed_out_primary {
         return Ok(TurnResult {
             narrative,
             state: TurnStatePayload::fallback_from_scene(input.campaign.current_scene),
             parsed_state: None,
             outcome: TurnParseOutcome::RawNarrativeFallback {
                 initial_error,
-                repair_error: if config.enable_json_repair {
+                repair_error: if timed_out_primary {
+                    "skipped JSON repair after primary generation hit timeout (story preserved)"
+                        .to_string()
+                } else if config.enable_json_repair {
                     "skipped JSON repair because narrative was empty".to_string()
                 } else {
                     "JSON repair disabled by config".to_string()
@@ -329,7 +333,155 @@ pub async fn execute_turn_with_status(
 }
 
 fn parse_state_payload(raw_json: &str) -> Result<TurnStatePayload, String> {
-    serde_json::from_str::<TurnStatePayload>(raw_json).map_err(|e| e.to_string())
+    if let Ok(payload) = serde_json::from_str::<TurnStatePayload>(raw_json) {
+        return Ok(payload);
+    }
+
+    // Lenient normalization pass for common small-model enum drift (e.g.
+    // `codex_updates[].kind: "character"` -> `"npc"`, unknown `audio_cue` -> `"none"`,
+    // stringified `pending_roll.dc`, or casing differences) while keeping `scene` strict
+    // so genuinely broken scene objects still trigger repair.
+    let mut val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| e.to_string())?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err("state payload must be a JSON object".to_string());
+    };
+
+    if let Some(scene_obj) = obj.get_mut("scene").and_then(|v| v.as_object_mut()) {
+        for field in ["biome", "time_of_day", "weather", "lighting", "mood"] {
+            if let Some(s) = scene_obj.get(field).and_then(|v| v.as_str()) {
+                let norm = s.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+                scene_obj.insert(field.to_string(), serde_json::Value::String(norm));
+            }
+        }
+    }
+
+    if let Some(audio_val) = obj.get("audio_cue") {
+        let normalized_audio = match audio_val.as_str() {
+            Some(s) => {
+                let norm = s.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+                if serde_json::from_value::<rpg_core::AudioCue>(serde_json::Value::String(
+                    norm.clone(),
+                ))
+                .is_ok()
+                {
+                    norm
+                } else {
+                    "none".to_string()
+                }
+            }
+            None => "none".to_string(),
+        };
+        obj.insert(
+            "audio_cue".to_string(),
+            serde_json::Value::String(normalized_audio),
+        );
+    }
+
+    if let Some(codex_arr) = obj.get_mut("codex_updates").and_then(|v| v.as_array_mut()) {
+        let mut cleaned = Vec::with_capacity(codex_arr.len());
+        for entry in codex_arr.drain(..) {
+            if let Some(mut map) = entry.as_object().cloned() {
+                let raw_kind = map
+                    .get("kind")
+                    .or_else(|| map.get("type"))
+                    .or_else(|| map.get("category"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let mapped_kind = match raw_kind.as_str() {
+                    "npc" | "character" | "person" | "companion" | "ally" | "creature"
+                    | "monster" | "enemy" | "faction" | "person_of_interest" => "npc",
+                    "location" | "place" | "region" | "area" | "building" | "landmark"
+                    | "cabin" | "town" | "village" | "city" | "dungeon" => "location",
+                    "quest" | "mission" | "objective" | "task" | "rumor" | "lore" | "item" => {
+                        "quest"
+                    }
+                    _ => continue,
+                };
+                let name = map
+                    .get("name")
+                    .or_else(|| map.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let note = map
+                    .get("note")
+                    .or_else(|| map.get("summary"))
+                    .or_else(|| map.get("description"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
+                if let (Some(name), Some(note)) = (name, note) {
+                    map.clear();
+                    map.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String(mapped_kind.to_string()),
+                    );
+                    map.insert("name".to_string(), serde_json::Value::String(name));
+                    map.insert("note".to_string(), serde_json::Value::String(note));
+                    cleaned.push(serde_json::Value::Object(map));
+                }
+            }
+        }
+        *codex_arr = cleaned;
+    }
+
+    if let Some(roll_val) = obj.get_mut("pending_roll") {
+        if let Some(roll_obj) = roll_val.as_object_mut() {
+            if let Some(dc_str) = roll_obj.get("dc").and_then(|v| v.as_str()) {
+                if let Ok(parsed_dc) = dc_str.trim().parse::<u8>() {
+                    roll_obj.insert("dc".to_string(), serde_json::Value::from(parsed_dc));
+                }
+            }
+            let valid = roll_obj
+                .get("stat")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+                && roll_obj.get("dc").and_then(|v| v.as_u64()).is_some()
+                && roll_obj.get("reason").and_then(|v| v.as_str()).is_some();
+            if !valid {
+                *roll_val = serde_json::Value::Null;
+            }
+        } else if !roll_val.is_null() {
+            *roll_val = serde_json::Value::Null;
+        }
+    }
+
+    if let Some(actions) = obj.get_mut("quick_actions").and_then(|v| v.as_array_mut()) {
+        actions.retain(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()));
+    }
+
+    if let Some(calls) = obj.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+        calls.retain_mut(|v| {
+            let Some(m) = v.as_object_mut() else {
+                return false;
+            };
+            let has_tool = m
+                .get("tool")
+                .and_then(|t| t.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_tool {
+                return false;
+            }
+            if !m.contains_key("args") || m.get("args").is_some_and(|a| a.is_null()) {
+                m.insert("args".to_string(), serde_json::json!({}));
+            }
+            true
+        });
+    }
+
+    if let Some(img_val) = obj.get("image_prompt") {
+        if !img_val.is_null() && !img_val.is_string() {
+            obj.insert("image_prompt".to_string(), serde_json::Value::Null);
+        }
+    }
+
+    serde_json::from_value::<TurnStatePayload>(val).map_err(|e| e.to_string())
 }
 
 /// Strips thinking blocks, optional markdown ```json fences, and isolates the outer

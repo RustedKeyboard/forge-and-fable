@@ -1,0 +1,19 @@
+[package]
+name = "rpg-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-relay direct P2P QUIC transport, NAT/firewall traversal, and signaling for Forge & Fable"
+
+[dependencies]
+blake3 = "1.5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+if-addrs = "0.13"
+igd-next = { version = "0.16", features = ["aio_tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

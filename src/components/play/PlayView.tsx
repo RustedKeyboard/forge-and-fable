@@ -327,6 +327,12 @@ export function PlayView({
               )}
               <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-amber-400 align-middle" />
             </div>
+            {streamingText && streamingStatus && streamingStatus !== 'Narrating scene...' && (
+              <div className="flex items-center gap-2 border-t border-obsidian-800/80 pt-2 font-mono text-[11px] text-amber-300/90">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                <span>{streamingStatus}</span>
+              </div>
+            )}
           </article>
         )}
 
