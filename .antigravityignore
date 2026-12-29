@@ -1,0 +1,56 @@
+# --- Rust & Cargo Build Outputs ---
+target/
+**/target/
+**/*.rs.bk
+Cargo.lock
+
+# --- Frontend / Node Dependencies & Bundles ---
+node_modules/
+dist/
+build/
+.vite/
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+
+# --- Tauri v2 Generated & Mobile Build Artifacts ---
+src-tauri/gen/schemas/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/app/build/
+src-tauri/gen/apple/DerivedData/
+# Uncomment until Milestone 5 if you initialize mobile early:
+# src-tauri/gen/android/
+# src-tauri/gen/apple/
+
+# --- Local Databases, Saves & Exports ---
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+saves/
+exports/
+
+# --- On-Device Models & Binary Media Caches ---
+# (Keep .svg un-ignored for modular ItemRenderer & SceneBackdrop work)
+models/
+cache/
+*.gguf
+*.bin
+*.task
+*.litertlm
+*.pte
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.ogg
+*.mp3
+*.wav
+
+# --- Secrets, Logs & OS Noise ---
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db

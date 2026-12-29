@@ -1,0 +1,41 @@
+# Rust build outputs (keep Cargo.lock tracked for app builds)
+/target/
+**/target/
+**/*.rs.bk
+
+# Frontend / Node
+node_modules/
+dist/
+build/
+.vite/
+
+# Tauri v2 generated schemas & mobile build outputs
+src-tauri/gen/schemas/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/app/build/
+src-tauri/gen/apple/DerivedData/
+
+# Local SQLite databases, saves & exports
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+saves/
+exports/
+
+# On-device AI models & generated media caches
+models/
+cache/
+*.gguf
+*.bin
+*.task
+*.litertlm
+*.pte
+
+# Secrets, logs & OS junk
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
