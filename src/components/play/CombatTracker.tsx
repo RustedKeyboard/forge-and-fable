@@ -15,6 +15,7 @@ import { ConditionPill } from '../shared/ConditionPill';
 interface CombatTrackerProps {
   combat: CombatState;
   busy: boolean;
+  readOnly?: boolean;
   onAdvanceTurn: () => void;
   onEndCombat: () => void;
 }
@@ -22,6 +23,7 @@ interface CombatTrackerProps {
 export function CombatTracker({
   combat,
   busy,
+  readOnly = false,
   onAdvanceTurn,
   onEndCombat,
 }: CombatTrackerProps) {
@@ -51,26 +53,32 @@ export function CombatTracker({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onAdvanceTurn}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-          >
-            <SkipForward className="h-3.5 w-3.5" />
-            Next Turn
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onEndCombat}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-obsidian-600 bg-obsidian-800 px-3 py-1.5 text-xs font-medium text-parchment-200 transition hover:bg-obsidian-700 disabled:opacity-50"
-          >
-            <Flag className="h-3.5 w-3.5" />
-            End Combat
-          </button>
-        </div>
+        {readOnly ? (
+          <span className="rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1 text-[11px] text-parchment-400">
+            Host-Authoritative Initiative
+          </span>
+        ) : (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onAdvanceTurn}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+              Next Turn
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onEndCombat}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-obsidian-600 bg-obsidian-800 px-3 py-1.5 text-xs font-medium text-parchment-200 transition hover:bg-obsidian-700 disabled:opacity-50"
+            >
+              <Flag className="h-3.5 w-3.5" />
+              End Combat
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">

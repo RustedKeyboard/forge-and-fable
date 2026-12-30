@@ -38,7 +38,7 @@ pub use cr_budget::{
 pub use dice::{CheckResult, DiceExpr, DiceRoller, Die, RollMode, RollOutcome, RolledAbilitySet};
 pub use difficulty::{Difficulty, DifficultyProfile};
 pub use events::{
-    active_timeline, replay_campaign_events, CampaignRecord, CampaignState, GameEvent,
+    active_timeline, apply_event, replay_campaign_events, CampaignRecord, CampaignState, GameEvent,
     GameEventPayload,
 };
 pub use memory::{
@@ -1120,5 +1120,77 @@ mod tests {
                 supported: CAMPAIGN_BUNDLE_SCHEMA_VERSION
             })
         );
+    }
+
+    #[test]
+    fn party_member_joined_replays_rewinds_and_applies_incrementally() {
+        let mut store = CampaignStore::open_in_memory().unwrap();
+        let fighter = sample_fighter();
+        let mut initial_state = store
+            .create_campaign(
+                "camp_coop",
+                "Sunless Citadel",
+                Difficulty::Adventurer,
+                default_persona(),
+                77,
+                vec![fighter],
+                SceneDescriptor::default(),
+                1000,
+            )
+            .unwrap();
+        assert_eq!(initial_state.party.len(), 1);
+
+        let mut rogue_skills = BTreeSet::new();
+        rogue_skills.insert(Skill::Stealth);
+        rogue_skills.insert(Skill::Perception);
+        let guest_sheet = CharacterSheet::new_level_1(
+            "pc_guest_1",
+            "Lyra",
+            Species::Elf,
+            Class::Rogue,
+            "Criminal",
+            AbilityMethod::StandardArray,
+            AbilityScores::new(8, 15, 13, 12, 14, 10),
+            rogue_skills,
+        )
+        .unwrap();
+
+        let join_ev = store
+            .append_event(
+                "camp_coop",
+                1,
+                1005,
+                GameEventPayload::PartyMemberJoined {
+                    character: Box::new(guest_sheet.clone()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(join_ev.event_type, "party_member_joined");
+
+        // Incremental apply_event matches full replay.
+        apply_event(&mut initial_state, &join_ev).unwrap();
+        let replayed = store.load_campaign_state("camp_coop").unwrap();
+        assert_eq!(initial_state, replayed);
+        assert_eq!(replayed.party.len(), 2);
+        assert_eq!(replayed.find_character("pc_guest_1").unwrap().name, "Lyra");
+
+        // Duplicate party_member_joined for the same ID is rejected cleanly.
+        assert!(matches!(
+            apply_event(&mut initial_state, &join_ev),
+            Err(CoreError::InvalidEventStream(_))
+        ));
+
+        // Tiered memory summarizes the join event.
+        let mem = store.load_tiered_memory("camp_coop", 4, &[]).unwrap();
+        assert!(mem
+            .hot_events
+            .iter()
+            .any(|e| e.summary.contains("Lyra") && e.summary.contains("joined the party")));
+
+        // Rewinding turn 1 cleanly removes the joined member from active state.
+        let rewound = store.rewind_last_turn("camp_coop", 1010).unwrap();
+        assert_eq!(rewound.party.len(), 1);
+        assert!(rewound.find_character("pc_guest_1").is_none());
     }
 }

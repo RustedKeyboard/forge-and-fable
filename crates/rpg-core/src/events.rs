@@ -132,6 +132,9 @@ pub enum GameEventPayload {
         quest: String,
         completed: bool,
     },
+    PartyMemberJoined {
+        character: Box<CharacterSheet>,
+    },
     TurnRewound {
         reverted_turn_index: u64,
         restored_to_seq: u64,
@@ -158,6 +161,7 @@ impl GameEventPayload {
             Self::CharacterLeveledUp { .. } => "character_leveled_up",
             Self::WorldFlagSet { .. } => "world_flag_set",
             Self::QuestUpdated { .. } => "quest_updated",
+            Self::PartyMemberJoined { .. } => "party_member_joined",
             Self::TurnRewound { .. } => "turn_rewound",
         }
     }
@@ -273,7 +277,9 @@ pub fn replay_campaign_events(events: &[GameEvent]) -> Result<CampaignState, Cor
     Ok(state)
 }
 
-fn apply_event(state: &mut CampaignState, ev: &GameEvent) -> Result<(), CoreError> {
+/// Applies a single authoritative `GameEvent` onto a `CampaignState` in place.
+/// Used both by deterministic replay and by multiplayer Guest shadow mirrors.
+pub fn apply_event(state: &mut CampaignState, ev: &GameEvent) -> Result<(), CoreError> {
     state.turn_index = state.turn_index.max(ev.turn_index);
     state.last_active_seq = ev.seq;
 
@@ -549,6 +555,15 @@ fn apply_event(state: &mut CampaignState, ev: &GameEvent) -> Result<(), CoreErro
             {
                 state.active_quests.push(quest.clone());
             }
+        }
+        GameEventPayload::PartyMemberJoined { character } => {
+            if state.find_character(&character.id).is_some() {
+                return Err(CoreError::InvalidEventStream(format!(
+                    "duplicate party member id '{}' in party_member_joined event",
+                    character.id
+                )));
+            }
+            state.party.push((**character).clone());
         }
         GameEventPayload::TurnRewound { .. } => {
             // Filtered out by active_timeline() prior to replay.

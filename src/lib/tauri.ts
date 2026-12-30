@@ -12,8 +12,10 @@ import type {
   CodexCategory,
   CodexEntry,
   CommittedTurnResponse,
+  CompleteOfflineJoinRequest,
   CreateCampaignRequest,
   CustomEntity,
+  DirectJoinRequest,
   DmPersona,
   DownloadedModelInfo,
   EncounterPoolFilter,
@@ -24,9 +26,18 @@ import type {
   GenerateEntityIpcRequest,
   GeneratedChronicleResult,
   GeneratedEntityResult,
+  GuestCampaignSnapshot,
+  GuestLevelUpRequest,
+  GuestManualRollRequest,
+  GuestRestRequest,
   HardwareRecommendationReport,
+  HostCampaignRequest,
+  HostOverrideCombatRequest,
+  HostOverrideCombatResponse,
   ImportBundleRequest,
   ImportBundleResponse,
+  JoinRoomCodeRequest,
+  LanDiscoveredHost,
   LevelUpRequest,
   LevelUpResponse,
   LlmProviderKind,
@@ -36,7 +47,14 @@ import type {
   MobileModelSpec,
   ModelDownloadEvent,
   ModelInstallStatus,
+  MultiplayerEvent,
+  MultiplayerStatusSnapshot,
+  NatDiagnosticReport,
+  OfflineJoinInitRequest,
+  OfflineJoinPendingResponse,
+  PartyChatMessage,
   PublicSettingsView,
+  PunchSuccess,
   RegenerateTurnRequest,
   RewindResponse,
   RolledAbilitySet,
@@ -45,9 +63,12 @@ import type {
   SceneArtCacheStats,
   SceneArtRequest,
   SceneArtResponse,
+  SendPartyChatRequest,
+  SubmitPartyIntentRequest,
   SubmitTurnRequest,
   TakeRestRequest,
   TakeRestResponse,
+  TriggerPartyTurnRequest,
   TurnStreamEvent,
   UsageStats,
   WorldChronicle,
@@ -185,7 +206,50 @@ const previewStore = {
       sfx_volume: 0.8,
       dice_3d_enabled: true,
     },
+    multiplayer: {
+      display_name: 'Adventurer',
+      max_party_size: 4,
+      enable_lan_mdns: true,
+      enable_upnp_nat_pmp: true,
+      enable_nostr_signaling: true,
+      nostr_relays: [
+        'wss://relay.damus.io',
+        'wss://nos.lol',
+        'wss://relay.primal.net',
+      ],
+      stun_servers: [
+        'stun.l.google.com:19302',
+        'stun.cloudflare.com:3478',
+        'stun1.l.google.com:19302',
+      ],
+      auto_sync_scene_art: true,
+    },
   } as AppSettings,
+  multiplayerListeners: new Set<(ev: MultiplayerEvent) => void>(),
+  multiplayer: {
+    role: 'offline',
+    local_peer_id: 'PRVW7K9M2X4N8Q1R',
+    local_public_key_hex: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    display_name: 'Adventurer',
+    campaign_id: null,
+    campaign_title: null,
+    room_code: null,
+    offline_offer_token: null,
+    host_peer_id: null,
+    host_listen_addr: null,
+    assigned_character_id: null,
+    turn_input_mode: 'exploration_gather',
+    active_combatant_id: null,
+    current_turn_index: 0,
+    last_synced_seq: 0,
+    max_party_size: 4,
+    roster: [],
+    pending_intents: [],
+    party_chat: [],
+    nat_report: null,
+    connected_nostr_relays: [],
+    lan_advertising: false,
+  } as MultiplayerStatusSnapshot,
   apiKeys: new Map<string, string>(),
   imageApiKeys: new Map<string, string>(),
   artCache: new Map<string, SceneArtResponse>(),
@@ -1369,7 +1433,464 @@ export const api = {
     }
     return buildPreviewSettings();
   },
+
+  // ==========================================================================
+  // Milestone 6C/6D: Zero-Relay P2P Multiplayer Commands
+  // ==========================================================================
+
+  async subscribeMultiplayerEvents(
+    onEvent: (event: MultiplayerEvent) => void,
+  ): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      const channel = new Channel<MultiplayerEvent>();
+      channel.onmessage = onEvent;
+      return invoke<MultiplayerStatusSnapshot>('subscribe_multiplayer_events', {
+        onEvent: channel,
+      });
+    }
+    previewStore.multiplayerListeners.add(onEvent);
+    return structuredClone(previewStore.multiplayer);
+  },
+
+  async getMultiplayerStatus(): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('get_multiplayer_status');
+    }
+    return structuredClone(previewStore.multiplayer);
+  },
+
+  async getGuestCampaignSnapshot(): Promise<GuestCampaignSnapshot | null> {
+    if (isTauriRuntime()) {
+      return invoke<GuestCampaignSnapshot | null>('get_guest_campaign_snapshot');
+    }
+    if (previewStore.multiplayer.role !== 'guest' || !previewStore.multiplayer.campaign_id) {
+      return null;
+    }
+    const camp = previewStore.campaigns.get(previewStore.multiplayer.campaign_id);
+    if (!camp) return null;
+    return {
+      state: structuredClone(camp.state),
+      active_events: resolveActiveTimeline(camp.events),
+      last_synced_seq: camp.state.last_active_seq,
+    };
+  },
+
+  async runNatDiagnostics(): Promise<NatDiagnosticReport> {
+    if (isTauriRuntime()) {
+      return invoke<NatDiagnosticReport>('run_nat_diagnostics');
+    }
+    await delay(280);
+    const report: NatDiagnosticReport = {
+      nat_type: { kind: 'endpoint_independent_cone' },
+      local_port: 49152,
+      has_global_ipv6: true,
+      port_mapping: previewStore.settings.multiplayer.enable_upnp_nat_pmp ? 'upnp_igd' : null,
+      external_addr: '203.0.113.42:49152',
+      stun_observations: ['203.0.113.42:49152', '203.0.113.42:49152'],
+      candidates: [
+        { addr: '192.168.1.44:49152', kind: 'lan_v4' },
+        { addr: '[2001:db8::44]:49152', kind: 'global_v6' },
+        { addr: '203.0.113.42:49152', kind: 'stun_reflexive' },
+      ],
+    };
+    previewStore.multiplayer.nat_report = report;
+    emitPreviewMultiplayer({ event: 'natUpdated', data: { report } });
+    return report;
+  },
+
+  async discoverLanHosts(scanMs?: number | null): Promise<LanDiscoveredHost[]> {
+    if (isTauriRuntime()) {
+      return invoke<LanDiscoveredHost[]>('discover_lan_hosts', { scanMs: scanMs ?? null });
+    }
+    await delay(400);
+    return [];
+  },
+
+  async hostCampaign(request: HostCampaignRequest): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('host_campaign', { request });
+    }
+    const camp = previewStore.campaigns.get(request.campaign_id);
+    if (!camp) throw { code: 'campaign_not_found', message: 'Campaign not found' };
+    const hostChar =
+      camp.state.party.find((p) => p.id === request.host_character_id) ?? camp.state.party[0];
+    const displayName =
+      request.display_name?.trim() || previewStore.settings.multiplayer.display_name || 'Host';
+    const natReport = await api.runNatDiagnostics();
+    const roomCode = `FORGE-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    previewStore.multiplayer = {
+      ...previewStore.multiplayer,
+      role: 'host',
+      display_name: displayName,
+      campaign_id: camp.state.campaign_id,
+      campaign_title: camp.state.title,
+      room_code: roomCode,
+      offline_offer_token: `FF1-OFFER:PREVIEW_${btoa(camp.state.title).replace(/=+$/g, '')}`,
+      host_peer_id: previewStore.multiplayer.local_peer_id,
+      host_listen_addr: '192.168.1.44:49152',
+      assigned_character_id: hostChar?.id ?? null,
+      turn_input_mode:
+        camp.state.mode.mode === 'combat' ? 'combat_strict_initiative' : 'exploration_gather',
+      active_combatant_id:
+        camp.state.mode.mode === 'combat'
+          ? (camp.state.mode.combatants[camp.state.mode.turn_index]?.id ?? null)
+          : null,
+      current_turn_index: camp.state.turn_index,
+      last_synced_seq: camp.state.last_active_seq,
+      max_party_size: request.max_party_size ?? previewStore.settings.multiplayer.max_party_size,
+      roster: [
+        {
+          peer_id: previewStore.multiplayer.local_peer_id,
+          display_name: displayName,
+          character_id: hostChar?.id ?? null,
+          character_name: hostChar?.name ?? null,
+          is_host: true,
+          connected: true,
+          ready: false,
+          ping_ms: 0,
+        },
+      ],
+      pending_intents: [],
+      party_chat: [],
+      nat_report: natReport,
+      connected_nostr_relays:
+        request.enable_nostr === false ? [] : [...previewStore.settings.multiplayer.nostr_relays],
+      lan_advertising: request.enable_lan_mdns !== false,
+    };
+    emitPreviewMultiplayer({
+      event: 'sessionStarted',
+      data: { status: structuredClone(previewStore.multiplayer) },
+    });
+    return structuredClone(previewStore.multiplayer);
+  },
+
+  async joinCampaignByRoomCode(request: JoinRoomCodeRequest): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('join_campaign_by_room_code', { request });
+    }
+    throw {
+      code: 'multiplayer_error',
+      message: `Room Code P2P QUIC join (${request.room_code}) requires the Tauri desktop/mobile runtime.`,
+    };
+  },
+
+  async createOfflineJoinAnswer(
+    request: OfflineJoinInitRequest,
+  ): Promise<OfflineJoinPendingResponse> {
+    if (isTauriRuntime()) {
+      return invoke<OfflineJoinPendingResponse>('create_offline_join_answer', { request });
+    }
+    const natReport = await api.runNatDiagnostics();
+    return {
+      answer_token: `FF1-ANS:PREVIEW_${Date.now().toString(36).toUpperCase()}`,
+      campaign_title: 'Preview Table',
+      host_display_name: 'Host',
+      host_peer_id: 'HOST7K9M2X4N8Q1R',
+      nat_report: natReport,
+    };
+  },
+
+  async acceptOfflineGuestAnswer(answerToken: string): Promise<PunchSuccess> {
+    if (isTauriRuntime()) {
+      return invoke<PunchSuccess>('accept_offline_guest_answer', { answerToken });
+    }
+    await delay(250);
+    return {
+      remote_addr: '192.168.1.99:51234',
+      path_kind: 'lan_v4',
+      elapsed_ms: 42,
+      probes_sent: 2,
+    };
+  },
+
+  async completeOfflineJoin(
+    request: CompleteOfflineJoinRequest,
+  ): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('complete_offline_join', { request });
+    }
+    throw {
+      code: 'multiplayer_error',
+      message: 'Offline P2P QUIC join requires the Tauri desktop/mobile runtime.',
+    };
+  },
+
+  async joinCampaignDirect(request: DirectJoinRequest): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('join_campaign_direct', { request });
+    }
+    throw {
+      code: 'multiplayer_error',
+      message: `Direct QUIC join (${request.host_addr}) requires the Tauri desktop/mobile runtime.`,
+    };
+  },
+
+  async reconnectMultiplayerSession(): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('reconnect_multiplayer_session');
+    }
+    throw {
+      code: 'multiplayer_error',
+      message: 'Session reconnect requires the Tauri desktop/mobile runtime.',
+    };
+  },
+
+  async leaveMultiplayerSession(reason?: string | null): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('leave_multiplayer_session', {
+        reason: reason ?? null,
+      });
+    }
+    previewStore.multiplayer = {
+      ...previewStore.multiplayer,
+      role: 'offline',
+      campaign_id: null,
+      campaign_title: null,
+      room_code: null,
+      offline_offer_token: null,
+      host_peer_id: null,
+      host_listen_addr: null,
+      assigned_character_id: null,
+      roster: [],
+      pending_intents: [],
+      party_chat: [],
+      connected_nostr_relays: [],
+      lan_advertising: false,
+    };
+    emitPreviewMultiplayer({
+      event: 'sessionClosed',
+      data: { reason: reason ?? 'Left session' },
+    });
+    return structuredClone(previewStore.multiplayer);
+  },
+
+  async submitPartyIntent(request: SubmitPartyIntentRequest): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('submit_party_intent', { request });
+    }
+    const mp = previewStore.multiplayer;
+    if (mp.role === 'offline') {
+      throw { code: 'not_in_multiplayer_session', message: 'Not in a multiplayer session.' };
+    }
+    const charId = request.character_id ?? mp.assigned_character_id ?? 'pc_1';
+    const me = mp.roster.find((p) => p.peer_id === mp.local_peer_id);
+    const entry = {
+      peer_id: mp.local_peer_id,
+      character_id: charId,
+      character_name: me?.character_name ?? 'Hero',
+      intent_text: request.intent_text.trim(),
+      ready: request.ready ?? true,
+      submitted_at_epoch_s: nowSec(),
+    };
+    mp.pending_intents = [
+      ...mp.pending_intents.filter((i) => i.peer_id !== mp.local_peer_id),
+      entry,
+    ];
+    if (me && request.ready !== undefined && request.ready !== null) {
+      me.ready = request.ready;
+    }
+    emitPreviewMultiplayer({
+      event: 'intentQueueUpdated',
+      data: {
+        turn_index: mp.current_turn_index,
+        mode: mp.turn_input_mode,
+        intents: structuredClone(mp.pending_intents),
+        active_combatant_id: mp.active_combatant_id,
+      },
+    });
+    emitPreviewMultiplayer({
+      event: 'rosterUpdated',
+      data: { roster: structuredClone(mp.roster) },
+    });
+    return structuredClone(mp);
+  },
+
+  async setPartyReady(ready: boolean): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('set_party_ready', { ready });
+    }
+    const mp = previewStore.multiplayer;
+    const me = mp.roster.find((p) => p.peer_id === mp.local_peer_id);
+    if (me) me.ready = ready;
+    for (const intent of mp.pending_intents) {
+      if (intent.peer_id === mp.local_peer_id) intent.ready = ready;
+    }
+    emitPreviewMultiplayer({
+      event: 'rosterUpdated',
+      data: { roster: structuredClone(mp.roster) },
+    });
+    emitPreviewMultiplayer({
+      event: 'intentQueueUpdated',
+      data: {
+        turn_index: mp.current_turn_index,
+        mode: mp.turn_input_mode,
+        intents: structuredClone(mp.pending_intents),
+        active_combatant_id: mp.active_combatant_id,
+      },
+    });
+    return structuredClone(mp);
+  },
+
+  async triggerPartyTurn(
+    request: TriggerPartyTurnRequest,
+    onEvent: (event: TurnStreamEvent) => void,
+  ): Promise<CommittedTurnResponse> {
+    if (isTauriRuntime()) {
+      const channel = new Channel<TurnStreamEvent>();
+      channel.onmessage = onEvent;
+      return invoke<CommittedTurnResponse>('trigger_party_turn', { request, onEvent: channel });
+    }
+    const mp = previewStore.multiplayer;
+    if (mp.role !== 'host' || !mp.campaign_id) {
+      throw { code: 'host_only', message: 'Only Host can trigger party turns.' };
+    }
+    const combined =
+      mp.pending_intents.length > 0
+        ? mp.pending_intents.map((i) => `${i.character_name}: ${i.intent_text}`).join('\n')
+        : request.fallback_host_intent?.trim() || 'Continue the adventure.';
+    mp.pending_intents = [];
+    for (const p of mp.roster) p.ready = false;
+    emitPreviewMultiplayer({
+      event: 'intentQueueUpdated',
+      data: {
+        turn_index: mp.current_turn_index,
+        mode: mp.turn_input_mode,
+        intents: [],
+        active_combatant_id: mp.active_combatant_id,
+      },
+    });
+    emitPreviewMultiplayer({
+      event: 'rosterUpdated',
+      data: { roster: structuredClone(mp.roster) },
+    });
+    return runPreviewTurn(
+      {
+        campaign_id: mp.campaign_id,
+        player_input: combined,
+        active_character_id: mp.assigned_character_id,
+        continuity_chronicle_id: request.continuity_chronicle_id,
+        dynamic_tone_cue: request.dynamic_tone_cue,
+      },
+      false,
+      onEvent,
+    );
+  },
+
+  async hostOverrideCombatTurn(
+    request: HostOverrideCombatRequest,
+    onEvent: (event: TurnStreamEvent) => void,
+  ): Promise<HostOverrideCombatResponse> {
+    if (isTauriRuntime()) {
+      const channel = new Channel<TurnStreamEvent>();
+      channel.onmessage = onEvent;
+      return invoke<HostOverrideCombatResponse>('host_override_combat_turn', {
+        request,
+        onEvent: channel,
+      });
+    }
+    const mp = previewStore.multiplayer;
+    if (mp.role !== 'host' || !mp.campaign_id) {
+      throw { code: 'host_only', message: 'Only Host can override combat turns.' };
+    }
+    const camp = previewStore.campaigns.get(mp.campaign_id);
+    if (!camp) throw { code: 'campaign_not_found', message: 'Campaign not found.' };
+    const skipped = mp.active_combatant_id ?? 'active_combatant';
+    emitPreviewMultiplayer({
+      event: 'hostOverrideNotice',
+      data: {
+        skipped_character_id: skipped,
+        reason: request.reason || 'Host override',
+      },
+    });
+    if (request.skip_turn || !request.override_intent?.trim()) {
+      const state = await api.advanceCombatTurn(mp.campaign_id);
+      return { skipped_character_id: skipped, campaign_state: state, committed_turn: null };
+    }
+    const committed = await runPreviewTurn(
+      {
+        campaign_id: mp.campaign_id,
+        player_input: request.override_intent.trim(),
+        active_character_id: skipped,
+        continuity_chronicle_id: request.continuity_chronicle_id,
+        dynamic_tone_cue: request.dynamic_tone_cue,
+      },
+      false,
+      onEvent,
+    );
+    return {
+      skipped_character_id: skipped,
+      campaign_state: committed.campaign_state,
+      committed_turn: committed,
+    };
+  },
+
+  async sendPartyChat(request: SendPartyChatRequest): Promise<PartyChatMessage> {
+    if (isTauriRuntime()) {
+      return invoke<PartyChatMessage>('send_party_chat', { request });
+    }
+    const mp = previewStore.multiplayer;
+    const me = mp.roster.find((p) => p.peer_id === mp.local_peer_id);
+    const msg: PartyChatMessage = {
+      message_id: uid('chat'),
+      sender_peer_id: mp.local_peer_id,
+      sender_name: mp.display_name,
+      character_name: me?.character_name ?? null,
+      text: request.text.trim(),
+      in_character: Boolean(request.in_character),
+      timestamp_epoch_s: nowSec(),
+    };
+    mp.party_chat = [...mp.party_chat.slice(-199), msg];
+    emitPreviewMultiplayer({ event: 'partyChatReceived', data: { message: msg } });
+    return msg;
+  },
+
+  async guestRequestManualRoll(request: GuestManualRollRequest): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('guest_request_manual_roll', { request });
+    }
+    return true;
+  },
+
+  async guestRequestRest(request: GuestRestRequest): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('guest_request_rest', { request });
+    }
+    return true;
+  },
+
+  async guestRequestLevelUp(request: GuestLevelUpRequest): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('guest_request_level_up', { request });
+    }
+    return true;
+  },
+
+  async kickPartyPeer(
+    peerId: string,
+    reason?: string | null,
+  ): Promise<MultiplayerStatusSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<MultiplayerStatusSnapshot>('kick_party_peer', {
+        peerId,
+        reason: reason ?? null,
+      });
+    }
+    previewStore.multiplayer.roster = previewStore.multiplayer.roster.filter(
+      (p) => p.peer_id !== peerId,
+    );
+    emitPreviewMultiplayer({
+      event: 'rosterUpdated',
+      data: { roster: structuredClone(previewStore.multiplayer.roster) },
+    });
+    return structuredClone(previewStore.multiplayer);
+  },
 };
+
+function emitPreviewMultiplayer(ev: MultiplayerEvent): void {
+  for (const listener of previewStore.multiplayerListeners) {
+    listener(ev);
+  }
+}
 
 async function runPreviewTurn(
   request: SubmitTurnRequest,

@@ -7,6 +7,7 @@ use rpg_llm::{CancellationToken, UsageStats};
 
 use crate::error::AppError;
 use crate::mobile_bridge::MobileBridgeHandle;
+use crate::multiplayer::{load_or_create_peer_identity, MultiplayerDeps, MultiplayerManager};
 use crate::paths::AppPaths;
 use crate::scene_art::SceneArtCache;
 use crate::secret_store::{platform_secret_store, SecretStore};
@@ -22,6 +23,7 @@ pub struct AppState {
     pub active_streams: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub session_usage: Arc<Mutex<HashMap<String, UsageStats>>>,
     pub last_engine_events: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pub multiplayer: Arc<MultiplayerManager>,
 }
 
 impl AppState {
@@ -32,21 +34,30 @@ impl AppState {
         paths: AppPaths,
         mobile_bridge: MobileBridgeHandle,
     ) -> Result<Self, AppError> {
-        let store = CampaignStore::open(&paths.db_path)?;
-        let art_cache = SceneArtCache::open(&paths.db_path)?;
-        let settings = AppSettings::load_or_default(&paths.settings_path)?;
+        let store = Arc::new(Mutex::new(CampaignStore::open(&paths.db_path)?));
+        let art_cache = Arc::new(Mutex::new(SceneArtCache::open(&paths.db_path)?));
+        let settings = Arc::new(RwLock::new(AppSettings::load_or_default(&paths.settings_path)?));
         let secrets = platform_secret_store(mobile_bridge.keystore_boundary());
+        let peer_identity = load_or_create_peer_identity(secrets.as_ref(), &paths)?;
+        let multiplayer = MultiplayerManager::new(MultiplayerDeps {
+            store: Arc::clone(&store),
+            art_cache: Arc::clone(&art_cache),
+            mobile_bridge: mobile_bridge.clone(),
+            settings: Arc::clone(&settings),
+            peer_identity,
+        });
 
         Ok(Self {
             paths,
-            store: Arc::new(Mutex::new(store)),
-            art_cache: Arc::new(Mutex::new(art_cache)),
+            store,
+            art_cache,
             secrets,
             mobile_bridge,
-            settings: Arc::new(RwLock::new(settings)),
+            settings,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             session_usage: Arc::new(Mutex::new(HashMap::new())),
             last_engine_events: Arc::new(Mutex::new(HashMap::new())),
+            multiplayer,
         })
     }
 
@@ -54,18 +65,30 @@ impl AppState {
     #[cfg(test)]
     pub fn new_for_test(temp_data_dir: std::path::PathBuf) -> Result<Self, AppError> {
         let paths = AppPaths::from_data_dir(temp_data_dir)?;
-        let store = CampaignStore::open_in_memory()?;
-        let art_cache = SceneArtCache::open_in_memory()?;
+        let store = Arc::new(Mutex::new(CampaignStore::open_in_memory()?));
+        let art_cache = Arc::new(Mutex::new(SceneArtCache::open_in_memory()?));
+        let secrets: Arc<dyn SecretStore> = Arc::new(crate::secret_store::InMemorySecretStore::new());
+        let mobile_bridge = MobileBridgeHandle::new();
+        let settings = Arc::new(RwLock::new(AppSettings::default()));
+        let peer_identity = load_or_create_peer_identity(secrets.as_ref(), &paths)?;
+        let multiplayer = MultiplayerManager::new(MultiplayerDeps {
+            store: Arc::clone(&store),
+            art_cache: Arc::clone(&art_cache),
+            mobile_bridge: mobile_bridge.clone(),
+            settings: Arc::clone(&settings),
+            peer_identity,
+        });
         Ok(Self {
             paths,
-            store: Arc::new(Mutex::new(store)),
-            art_cache: Arc::new(Mutex::new(art_cache)),
-            secrets: Arc::new(crate::secret_store::InMemorySecretStore::new()),
-            mobile_bridge: MobileBridgeHandle::new(),
-            settings: Arc::new(RwLock::new(AppSettings::default())),
+            store,
+            art_cache,
+            secrets,
+            mobile_bridge,
+            settings,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             session_usage: Arc::new(Mutex::new(HashMap::new())),
             last_engine_events: Arc::new(Mutex::new(HashMap::new())),
+            multiplayer,
         })
     }
 

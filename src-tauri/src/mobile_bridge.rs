@@ -57,6 +57,13 @@ pub trait MobilePlatformBridge: Send + Sync {
     fn set_download_guard(&self, _state: &MobileDownloadGuardState) -> Result<(), AppError> {
         Ok(())
     }
+
+    /// Acquires or releases the Android `WifiManager.MulticastLock` required to receive
+    /// LAN mDNS (`_forgefable._udp.local.`) multicast packets while hosting or scanning.
+    /// No-op on Desktop and iOS (iOS uses `NSLocalNetworkUsageDescription` + `NSBonjourServices`).
+    fn set_multicast_lock(&self, _enabled: bool) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// Adapter that plugs any `MobilePlatformBridge` into `MobileKeystoreBoundary` as a `SecretStore`.
@@ -200,6 +207,12 @@ impl MobileBridgeHandle {
             let _ = bridge.set_download_guard(state);
         }
     }
+
+    pub fn set_multicast_lock(&self, enabled: bool) {
+        if let Ok(bridge) = self.current_bridge() {
+            let _ = bridge.set_multicast_lock(enabled);
+        }
+    }
 }
 
 #[cfg(mobile)]
@@ -310,6 +323,16 @@ mod native_impl {
                 .run_mobile_plugin::<serde_json::Value>("setDownloadGuard", state)
                 .map(|_| ())
                 .map_err(|e| AppError::MobileBridge(format!("native setDownloadGuard failed: {e}")))
+        }
+
+        fn set_multicast_lock(&self, enabled: bool) -> Result<(), AppError> {
+            self.handle
+                .run_mobile_plugin::<serde_json::Value>(
+                    "setMulticastLock",
+                    serde_json::json!({ "enabled": enabled }),
+                )
+                .map(|_| ())
+                .map_err(|e| AppError::MobileBridge(format!("native setMulticastLock failed: {e}")))
         }
     }
 }

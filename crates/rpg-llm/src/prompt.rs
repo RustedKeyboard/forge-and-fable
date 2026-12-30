@@ -57,6 +57,98 @@ fn template_body() -> &'static str {
     trimmed
 }
 
+/// Single party member's untrusted action intent for multiplayer Exploration gathering
+/// or Combat turn resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartyIntentEntry<'a> {
+    pub character_name: &'a str,
+    pub player_name: Option<&'a str>,
+    pub intent_text: &'a str,
+}
+
+impl<'a> PartyIntentEntry<'a> {
+    pub fn new(character_name: &'a str, intent_text: &'a str) -> Self {
+        Self {
+            character_name,
+            player_name: None,
+            intent_text,
+        }
+    }
+
+    pub fn with_player_name(mut self, player_name: Option<&'a str>) -> Self {
+        self.player_name = player_name;
+        self
+    }
+}
+
+/// Sanitizes a character or player label for safe inclusion inside the Layer 5 intent block
+/// (neutralizes `<player_intent>` tags, collapses line breaks / control chars, and bounds length).
+fn sanitize_speaker_label(raw: &str) -> String {
+    let tag_safe = sanitize_player_intent(raw);
+    let cleaned: String = tag_safe
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '\r' || c == '\n' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(64).collect()
+}
+
+/// Formats one or more party member intents into a single sanitized, tag-breakout-safe block
+/// suitable for `TurnPromptInput::player_input` (wrapped inside Layer 5's `<player_intent>` fence).
+///
+/// Every character name, optional player name, and intent body is neutralized against
+/// `<player_intent>` / `</player_intent>` tag breakout and control-character spoofing.
+pub fn format_party_intents(intents: &[PartyIntentEntry<'_>]) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(intents.len());
+
+    for entry in intents {
+        let intent = sanitize_player_intent(entry.intent_text);
+        if intent.is_empty() {
+            continue;
+        }
+        let char_label = sanitize_speaker_label(entry.character_name);
+        let char_display = if char_label.is_empty() {
+            "Adventurer".to_string()
+        } else {
+            char_label
+        };
+
+        let speaker = match entry
+            .player_name
+            .map(sanitize_speaker_label)
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(&char_display))
+        {
+            Some(player) => format!("{char_display} ({player})"),
+            None => char_display,
+        };
+
+        // Indent any embedded newlines in the intent so a guest cannot forge another
+        // `- CharacterName:` bullet line inside the party block.
+        let indented_intent = intent.replace('\n', "\n  ");
+        lines.push(format!("- {speaker}: {indented_intent}"));
+    }
+
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    if lines.len() == 1 {
+        format!("[Party Action]\n{}", lines[0])
+    } else {
+        format!(
+            "[Party Actions — Simultaneous Turn ({} characters)]\n{}",
+            lines.len(),
+            lines.join("\n")
+        )
+    }
+}
+
 /// Neutralizes `<player_intent>` / `</player_intent>` tags (any ASCII casing) inside
 /// untrusted user text so player attempts cannot break out of the Layer 5 fence.
 pub fn sanitize_player_intent(raw: &str) -> String {

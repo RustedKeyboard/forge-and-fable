@@ -48,6 +48,7 @@ interface CharacterDrawerProps {
   campaign: CampaignState;
   codex: CodexEntry[];
   activeCharacterId: string;
+  isGuest?: boolean;
   onSelectCharacter: (id: string) => void;
   onOpenLevelUp: (character: CharacterSheet) => void;
   onUpsertCodex: (entry: CodexEntry) => Promise<void>;
@@ -60,6 +61,7 @@ export function CharacterDrawer({
   campaign,
   codex,
   activeCharacterId,
+  isGuest = false,
   onSelectCharacter,
   onOpenLevelUp,
   onUpsertCodex,
@@ -540,14 +542,16 @@ export function CharacterDrawer({
                     className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 py-1.5 pl-8 pr-2.5 text-xs text-parchment-100 placeholder:text-parchment-400 focus:border-amber-500 focus:outline-none"
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setAddingCodex((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Add
-                </button>
+                {!isGuest && (
+                  <button
+                    type="button"
+                    onClick={() => setAddingCodex((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap gap-1">

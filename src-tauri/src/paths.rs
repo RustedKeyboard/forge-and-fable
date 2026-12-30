@@ -6,6 +6,7 @@ use crate::error::AppError;
 
 pub const DB_FILENAME: &str = "forge_and_fable.sqlite";
 pub const SETTINGS_FILENAME: &str = "settings.json";
+pub const PEER_IDENTITY_FILENAME: &str = "peer_identity.key";
 pub const EXPORTS_DIRNAME: &str = "exports";
 pub const MODELS_DIRNAME: &str = "models";
 
@@ -17,6 +18,7 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub settings_path: PathBuf,
+    pub peer_identity_path: PathBuf,
     pub exports_dir: PathBuf,
     pub models_dir: PathBuf,
 }
@@ -31,11 +33,13 @@ impl AppPaths {
 
         let db_path = data_dir.join(DB_FILENAME);
         let settings_path = data_dir.join(SETTINGS_FILENAME);
+        let peer_identity_path = data_dir.join(PEER_IDENTITY_FILENAME);
 
         Ok(Self {
             data_dir,
             db_path,
             settings_path,
+            peer_identity_path,
             exports_dir,
             models_dir,
         })

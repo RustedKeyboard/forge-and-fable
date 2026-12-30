@@ -368,6 +368,10 @@ fn summarize_event(ev: &GameEvent) -> String {
             let status = if *completed { "completed" } else { "accepted" };
             format!("Quest '{quest}' {status}.")
         }
+        GameEventPayload::PartyMemberJoined { character } => format!(
+            "{} (L{} {:?} {:?}) joined the party.",
+            character.name, character.level, character.species, character.class
+        ),
         GameEventPayload::TurnRewound {
             reverted_turn_index,
             restored_turn_index,

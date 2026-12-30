@@ -41,6 +41,13 @@ use crate::model_downloader::{
     delete_model_files, download_model_resumable, DownloadOptions, DownloadedModelInfo,
     ModelDownloadEvent,
 };
+use crate::multiplayer::{
+    CompleteOfflineJoinRequest, DirectJoinRequest, GuestCampaignSnapshot, GuestLevelUpRequest,
+    GuestManualRollRequest, GuestRestRequest, HostCampaignRequest, HostOverrideCombatRequest,
+    HostOverrideCombatResponse, JoinRoomCodeRequest, MultiplayerEvent, MultiplayerStatusSnapshot,
+    OfflineJoinInitRequest, OfflineJoinPendingResponse, PartyChatMessage, SendPartyChatRequest,
+    SubmitPartyIntentRequest, TriggerPartyTurnRequest,
+};
 use crate::scene_art::{
     build_scene_art_prompt, compute_prompt_hash, fetch_scene_art_png, CachedSceneArt,
     SceneArtCacheStats, SceneArtResponse,
@@ -443,6 +450,9 @@ pub async fn perform_generate_scene_art(
         cache.put(&cached)?;
     }
 
+    // Stream freshly generated SceneArt to connected multiplayer Guests (no-op if offline/guest).
+    state.multiplayer.broadcast_host_scene_art(&cached);
+
     Ok(SceneArtResponse::from_cached(&cached, false))
 }
 
@@ -734,6 +744,7 @@ pub fn perform_rewind_last_turn(
     state: &AppState,
     campaign_id: &str,
 ) -> Result<RewindResponse, AppError> {
+    state.multiplayer.ensure_not_guest("rewind turns")?;
     let mut store = state
         .store
         .lock()
@@ -743,6 +754,7 @@ pub fn perform_rewind_last_turn(
     drop(store);
 
     let _ = state.set_last_engine_events(campaign_id, Vec::new());
+    state.multiplayer.broadcast_host_rewind(campaign_id, &rewound);
 
     Ok(RewindResponse {
         campaign_state: rewound,
@@ -756,6 +768,7 @@ pub async fn perform_regenerate_with_provider(
     req: RegenerateTurnRequest,
     emit: Arc<dyn Fn(TurnStreamEvent) + Send + Sync>,
 ) -> Result<CommittedTurnResponse, AppError> {
+    state.multiplayer.ensure_not_guest("regenerate turns")?;
     // 1. Enforce Ironman regenerate lock and recover the last turn's exact player_intent.
     let last_player_intent = {
         let mut store = state
@@ -809,6 +822,9 @@ pub fn perform_take_rest(
     state: &AppState,
     req: TakeRestRequest,
 ) -> Result<TakeRestResponse, AppError> {
+    state
+        .multiplayer
+        .ensure_not_guest("apply rests directly (use guest_request_rest)")?;
     let mut store = state
         .store
         .lock()
@@ -837,6 +853,7 @@ pub fn perform_take_rest(
     );
     let ts = now_epoch_s();
     let mut reports = Vec::with_capacity(targets.len());
+    let mut appended = Vec::with_capacity(targets.len());
 
     for mut sheet in targets {
         let report = match req.kind {
@@ -845,7 +862,7 @@ pub fn perform_take_rest(
             }
             RestKind::LongRest => apply_long_rest(&mut sheet, campaign.difficulty),
         };
-        store.append_event(
+        let ev = store.append_event(
             &req.campaign_id,
             campaign.turn_index,
             ts,
@@ -860,10 +877,15 @@ pub fn perform_take_rest(
             },
             None,
         )?;
+        appended.push(ev);
         reports.push((sheet.id, report));
     }
 
     let updated = store.load_campaign_state(&req.campaign_id)?;
+    drop(store);
+    state
+        .multiplayer
+        .broadcast_host_committed_events(&req.campaign_id, &appended, &updated);
     Ok(TakeRestResponse {
         campaign_state: updated,
         reports,
@@ -874,6 +896,9 @@ pub fn perform_level_up(
     state: &AppState,
     req: LevelUpRequest,
 ) -> Result<LevelUpResponse, AppError> {
+    state
+        .multiplayer
+        .ensure_not_guest("level up directly (use guest_request_level_up)")?;
     let mut store = state
         .store
         .lock()
@@ -897,7 +922,7 @@ pub fn perform_level_up(
     );
     let report = apply_level_up(&mut sheet, req.spec, &mut roller)?;
 
-    store.append_event(
+    let ev = store.append_event(
         &req.campaign_id,
         campaign.turn_index,
         now_epoch_s(),
@@ -912,6 +937,10 @@ pub fn perform_level_up(
     )?;
 
     let updated = store.load_campaign_state(&req.campaign_id)?;
+    drop(store);
+    state
+        .multiplayer
+        .broadcast_host_committed_events(&req.campaign_id, &[ev], &updated);
     Ok(LevelUpResponse {
         campaign_state: updated,
         report,
@@ -1328,6 +1357,9 @@ pub fn roll_dice(
     };
 
     if let Some(campaign_id) = request.campaign_id {
+        state
+            .multiplayer
+            .ensure_not_guest("commit manual rolls directly (use guest_request_manual_roll)")?;
         let mut store = state
             .store
             .lock()
@@ -1338,7 +1370,7 @@ pub fn roll_dice(
             .or_else(|| campaign.party.first().map(|p| p.id.clone()))
             .unwrap_or_else(|| "player".to_string());
         let label = request.label.unwrap_or_else(|| request.expr.clone());
-        store.append_event(
+        let ev = store.append_event(
             &campaign_id,
             campaign.turn_index,
             now_epoch_s(),
@@ -1349,6 +1381,11 @@ pub fn roll_dice(
             },
             None,
         )?;
+        let updated = store.load_campaign_state(&campaign_id)?;
+        drop(store);
+        state
+            .multiplayer
+            .broadcast_host_committed_events(&campaign_id, &[ev], &updated);
     }
 
     Ok(outcome)
@@ -1359,6 +1396,7 @@ pub fn advance_combat_turn(
     state: State<'_, AppState>,
     campaign_id: String,
 ) -> Result<CampaignState, AppError> {
+    state.multiplayer.ensure_not_guest("advance combat turns")?;
     let mut store = state
         .store
         .lock()
@@ -1367,14 +1405,19 @@ pub fn advance_combat_turn(
     if !matches!(campaign.mode, rpg_core::GameMode::Combat(_)) {
         return Err(AppError::Core(rpg_core::CoreError::NotInCombat));
     }
-    store.append_event(
+    let ev = store.append_event(
         &campaign_id,
         campaign.turn_index,
         now_epoch_s(),
         GameEventPayload::CombatTurnAdvanced,
         None,
     )?;
-    Ok(store.load_campaign_state(&campaign_id)?)
+    let updated = store.load_campaign_state(&campaign_id)?;
+    drop(store);
+    state
+        .multiplayer
+        .broadcast_host_committed_events(&campaign_id, &[ev], &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1382,6 +1425,7 @@ pub fn end_combat(
     state: State<'_, AppState>,
     campaign_id: String,
 ) -> Result<CampaignState, AppError> {
+    state.multiplayer.ensure_not_guest("end combat")?;
     let mut store = state
         .store
         .lock()
@@ -1390,14 +1434,19 @@ pub fn end_combat(
     if !matches!(campaign.mode, rpg_core::GameMode::Combat(_)) {
         return Err(AppError::Core(rpg_core::CoreError::NotInCombat));
     }
-    store.append_event(
+    let ev = store.append_event(
         &campaign_id,
         campaign.turn_index,
         now_epoch_s(),
         GameEventPayload::CombatEnded,
         None,
     )?;
-    Ok(store.load_campaign_state(&campaign_id)?)
+    let updated = store.load_campaign_state(&campaign_id)?;
+    drop(store);
+    state
+        .multiplayer
+        .broadcast_host_committed_events(&campaign_id, &[ev], &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1946,4 +1995,228 @@ pub fn activate_local_image_model(
     model_id: String,
 ) -> Result<PublicSettingsView, AppError> {
     perform_activate_local_image_model(&state, &model_id)
+}
+
+// ============================================================================
+// Milestone 6C: Host-Authoritative Zero-Relay P2P Multiplayer IPC Commands
+// ============================================================================
+
+#[tauri::command]
+pub fn subscribe_multiplayer_events(
+    state: State<'_, AppState>,
+    on_event: Channel<MultiplayerEvent>,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    let mut rx = state.multiplayer.subscribe_events();
+    let snapshot = state.multiplayer.status_snapshot()?;
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if on_event.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn get_multiplayer_status(
+    state: State<'_, AppState>,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.status_snapshot()
+}
+
+#[tauri::command]
+pub fn get_guest_campaign_snapshot(
+    state: State<'_, AppState>,
+) -> Result<Option<GuestCampaignSnapshot>, AppError> {
+    state.multiplayer.guest_campaign_snapshot()
+}
+
+#[tauri::command]
+pub async fn run_nat_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<rpg_net::NatDiagnosticReport, AppError> {
+    state.multiplayer.run_nat_diagnostics().await
+}
+
+#[tauri::command]
+pub async fn discover_lan_hosts(
+    state: State<'_, AppState>,
+    scan_ms: Option<u64>,
+) -> Result<Vec<rpg_net::LanDiscoveredHost>, AppError> {
+    state.multiplayer.discover_lan_hosts(scan_ms).await
+}
+
+#[tauri::command]
+pub async fn host_campaign(
+    state: State<'_, AppState>,
+    request: HostCampaignRequest,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.host_campaign(request).await
+}
+
+#[tauri::command]
+pub async fn join_campaign_by_room_code(
+    state: State<'_, AppState>,
+    request: JoinRoomCodeRequest,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.join_campaign_by_room_code(request).await
+}
+
+#[tauri::command]
+pub async fn create_offline_join_answer(
+    state: State<'_, AppState>,
+    request: OfflineJoinInitRequest,
+) -> Result<OfflineJoinPendingResponse, AppError> {
+    state.multiplayer.create_offline_join_answer(request).await
+}
+
+#[tauri::command]
+pub async fn accept_offline_guest_answer(
+    state: State<'_, AppState>,
+    answer_token: String,
+) -> Result<rpg_net::PunchSuccess, AppError> {
+    state
+        .multiplayer
+        .accept_offline_guest_answer(&answer_token)
+        .await
+}
+
+#[tauri::command]
+pub async fn complete_offline_join(
+    state: State<'_, AppState>,
+    request: CompleteOfflineJoinRequest,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.complete_offline_join(request).await
+}
+
+#[tauri::command]
+pub async fn join_campaign_direct(
+    state: State<'_, AppState>,
+    request: DirectJoinRequest,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.join_campaign_direct(request).await
+}
+
+#[tauri::command]
+pub async fn reconnect_multiplayer_session(
+    state: State<'_, AppState>,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.reconnect_session().await
+}
+
+#[tauri::command]
+pub async fn leave_multiplayer_session(
+    state: State<'_, AppState>,
+    reason: Option<String>,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.leave_session(reason).await
+}
+
+#[tauri::command]
+pub fn submit_party_intent(
+    state: State<'_, AppState>,
+    request: SubmitPartyIntentRequest,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.submit_party_intent(request)
+}
+
+#[tauri::command]
+pub fn set_party_ready(
+    state: State<'_, AppState>,
+    ready: bool,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.set_party_ready(ready)
+}
+
+#[tauri::command]
+pub async fn trigger_party_turn(
+    state: State<'_, AppState>,
+    request: TriggerPartyTurnRequest,
+    on_event: Channel<TurnStreamEvent>,
+) -> Result<CommittedTurnResponse, AppError> {
+    let settings = state.snapshot_settings()?;
+    let provider = settings.build_provider(state.secrets.as_ref())?;
+    let emit: Arc<dyn Fn(TurnStreamEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    state
+        .multiplayer
+        .host_trigger_party_turn_with_provider(&state, provider.as_ref(), request, emit)
+        .await
+}
+
+#[tauri::command]
+pub async fn host_override_combat_turn(
+    state: State<'_, AppState>,
+    request: HostOverrideCombatRequest,
+    on_event: Channel<TurnStreamEvent>,
+) -> Result<HostOverrideCombatResponse, AppError> {
+    let provider = if request.skip_turn
+        || request
+            .override_intent
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        None
+    } else {
+        let settings = state.snapshot_settings()?;
+        Some(settings.build_provider(state.secrets.as_ref())?)
+    };
+    let emit: Arc<dyn Fn(TurnStreamEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = on_event.send(ev);
+    });
+    state
+        .multiplayer
+        .host_override_combat_turn_with_provider(&state, provider.as_deref(), request, emit)
+        .await
+}
+
+#[tauri::command]
+pub fn send_party_chat(
+    state: State<'_, AppState>,
+    request: SendPartyChatRequest,
+) -> Result<PartyChatMessage, AppError> {
+    state.multiplayer.send_party_chat(request)
+}
+
+#[tauri::command]
+pub fn guest_request_manual_roll(
+    state: State<'_, AppState>,
+    request: GuestManualRollRequest,
+) -> Result<bool, AppError> {
+    state.multiplayer.guest_request_manual_roll(request)
+}
+
+#[tauri::command]
+pub fn guest_request_rest(
+    state: State<'_, AppState>,
+    request: GuestRestRequest,
+) -> Result<bool, AppError> {
+    state.multiplayer.guest_request_rest(request)
+}
+
+#[tauri::command]
+pub fn guest_request_level_up(
+    state: State<'_, AppState>,
+    request: GuestLevelUpRequest,
+) -> Result<bool, AppError> {
+    state.multiplayer.guest_request_level_up(request)
+}
+
+#[tauri::command]
+pub fn kick_party_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+    reason: Option<String>,
+) -> Result<MultiplayerStatusSnapshot, AppError> {
+    state.multiplayer.kick_peer(&peer_id, reason)
 }

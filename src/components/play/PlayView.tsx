@@ -16,6 +16,7 @@ import {
 import type {
   CampaignSnapshotResponse,
   GameEvent,
+  MultiplayerStatusSnapshot,
   PendingRoll,
   RollMode,
   RollOutcome,
@@ -26,6 +27,7 @@ import { formatSnakeLabel, resolveActiveTimeline } from '../../lib/srd';
 import { CombatTracker } from './CombatTracker';
 import { SceneBackdrop, moodAmbientGradient } from '../visuals/SceneBackdrop';
 import { DiceTray3D, type ActiveDiceRoll } from '../dice/DiceTray3D';
+import { PartyIntentBar } from '../multiplayer/PartyIntentBar';
 
 interface PlayViewProps {
   snapshot: CampaignSnapshotResponse;
@@ -60,6 +62,14 @@ interface PlayViewProps {
   onRollDice: (expr: string, mode: RollMode, label?: string) => Promise<RollOutcome | null>;
   onAdvanceCombatTurn: () => Promise<void>;
   onEndCombat: () => Promise<void>;
+  multiplayerStatus?: MultiplayerStatusSnapshot | null;
+  chatUnreadCount?: number;
+  hostOverrideNotice?: string | null;
+  onTogglePartyReady?: (ready: boolean) => Promise<void>;
+  onTriggerPartyTurn?: (forceUnready: boolean) => Promise<void>;
+  onHostOverrideCombat?: (skipTurn: boolean, overrideIntent: string | null) => Promise<void>;
+  onOpenMultiplayerLobby?: () => void;
+  onOpenPartyChat?: () => void;
 }
 
 const TONE_CUES = [
@@ -103,6 +113,14 @@ export function PlayView({
   onRollDice,
   onAdvanceCombatTurn,
   onEndCombat,
+  multiplayerStatus = null,
+  chatUnreadCount = 0,
+  hostOverrideNotice = null,
+  onTogglePartyReady,
+  onTriggerPartyTurn,
+  onHostOverrideCombat,
+  onOpenMultiplayerLobby,
+  onOpenPartyChat,
 }: PlayViewProps) {
   const [input, setInput] = useState('');
   const [toneCue, setToneCue] = useState('');
@@ -129,6 +147,18 @@ export function PlayView({
   const campaign = snapshot.state;
   const isIronman = campaign.difficulty === 'ironman';
   const inCombat = campaign.mode.mode === 'combat';
+  const mpRole = multiplayerStatus?.role ?? 'offline';
+  const isGuest = mpRole === 'guest';
+  const isHost = mpRole === 'host';
+  const isMultiplayer = mpRole !== 'offline';
+  const hasConnectedGuests =
+    isHost && (multiplayerStatus?.roster.some((p) => !p.is_host && p.connected) ?? false);
+  const isCombatStrict =
+    isMultiplayer && multiplayerStatus?.turn_input_mode === 'combat_strict_initiative';
+  const isGuestWaitingInCombat =
+    isGuest &&
+    isCombatStrict &&
+    multiplayerStatus?.active_combatant_id !== multiplayerStatus?.assigned_character_id;
   const activeChar =
     campaign.party.find((p) => p.id === activeCharacterId) ?? campaign.party[0];
 
@@ -147,13 +177,13 @@ export function PlayView({
   async function handleSubmit(e?: React.FormEvent) {
     e?.preventDefault();
     const trimmed = input.trim();
-    if (!trimmed || isStreaming) return;
+    if (!trimmed || isStreaming || isGuestWaitingInCombat) return;
     setInput('');
     await onSubmitTurn(trimmed, toneCue || null);
   }
 
   async function handleQuickAction(action: string) {
-    if (isStreaming) return;
+    if (isStreaming || isGuestWaitingInCombat) return;
     await onSubmitTurn(action, toneCue || null);
   }
 
@@ -192,12 +222,12 @@ export function PlayView({
         dmPersonaName={campaign.persona.name}
         turnIndex={campaign.turn_index}
         graphicsModular={graphicsModular}
-        aiArtEnabled={aiArtEnabled}
+        aiArtEnabled={isGuest ? false : aiArtEnabled}
         aiArt={aiArt}
-        aiArtLoading={aiArtLoading}
-        aiArtError={aiArtError}
-        onGenerateAiArt={onGenerateAiArt}
-        onCancelAiArt={onCancelAiArt}
+        aiArtLoading={isGuest ? false : aiArtLoading}
+        aiArtError={isGuest ? null : aiArtError}
+        onGenerateAiArt={isGuest ? undefined : onGenerateAiArt}
+        onCancelAiArt={isGuest ? undefined : onCancelAiArt}
       />
 
       {/* Permadeath Banner */}
@@ -225,6 +255,7 @@ export function PlayView({
           <CombatTracker
             combat={campaign.mode}
             busy={isStreaming || actionBusy}
+            readOnly={isGuest}
             onAdvanceTurn={async () => {
               setActionBusy(true);
               try {
@@ -309,15 +340,21 @@ export function PlayView({
                   ? `Turn ${streamingTurnIndex ?? campaign.turn_index + 1} · ${streamingStatus}`
                   : `Streaming Turn ${streamingTurnIndex ?? campaign.turn_index + 1}...`}
               </span>
-              <button
-                type="button"
-                disabled={isCancelling}
-                onClick={onCancelGeneration}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/50 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                {isCancelling ? 'Stopping...' : 'Stop Generating'}
-              </button>
+              {isGuest ? (
+                <span className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200">
+                  Live from Host
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isCancelling}
+                  onClick={onCancelGeneration}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/50 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                  {isCancelling ? 'Stopping...' : 'Stop Generating'}
+                </button>
+              )}
             </div>
             <div className="narrative-prose whitespace-pre-wrap text-[15px] text-parchment-100">
               {streamingText || (
@@ -402,6 +439,29 @@ export function PlayView({
 
       {/* Bottom Controls Deck */}
       <div className="border-t border-obsidian-800 bg-obsidian-900/95 px-4 py-3 space-y-2.5">
+        {/* Multiplayer Party Intent Bar */}
+        {isMultiplayer &&
+          multiplayerStatus &&
+          onTogglePartyReady &&
+          onTriggerPartyTurn &&
+          onHostOverrideCombat &&
+          onOpenMultiplayerLobby &&
+          onOpenPartyChat && (
+            <PartyIntentBar
+              status={multiplayerStatus}
+              campaign={campaign}
+              isStreaming={isStreaming}
+              busy={actionBusy}
+              chatUnreadCount={chatUnreadCount}
+              hostOverrideNotice={hostOverrideNotice}
+              onToggleReady={onTogglePartyReady}
+              onTriggerPartyTurn={onTriggerPartyTurn}
+              onHostOverrideCombat={onHostOverrideCombat}
+              onOpenLobby={onOpenMultiplayerLobby}
+              onOpenChat={onOpenPartyChat}
+            />
+          )}
+
         {/* Quick Actions Chips */}
         {campaign.last_quick_actions.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
@@ -410,7 +470,7 @@ export function PlayView({
               <button
                 key={idx}
                 type="button"
-                disabled={isStreaming}
+                disabled={isStreaming || isGuestWaitingInCombat}
                 onClick={() => handleQuickAction(action)}
                 className="rounded-full border border-obsidian-600 bg-obsidian-850 px-3 py-1 text-xs text-parchment-200 transition hover:border-amber-500/50 hover:bg-obsidian-800 hover:text-amber-200 disabled:opacity-40"
               >
@@ -426,7 +486,7 @@ export function PlayView({
             {/* Rewind */}
             <button
               type="button"
-              disabled={isStreaming || isIronman || campaign.turn_index === 0 || actionBusy}
+              disabled={isGuest || isStreaming || isIronman || campaign.turn_index === 0 || actionBusy}
               onClick={async () => {
                 setActionBusy(true);
                 try {
@@ -436,9 +496,11 @@ export function PlayView({
                 }
               }}
               title={
-                isIronman
-                  ? 'Permanently locked in Ironman difficulty'
-                  : 'Rewind the last turn (append-only event log)'
+                isGuest
+                  ? 'Host-only in multiplayer'
+                  : isIronman
+                    ? 'Permanently locked in Ironman difficulty'
+                    : 'Rewind the last turn (append-only event log)'
               }
               className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-parchment-200 transition hover:border-obsidian-500 disabled:opacity-40"
             >
@@ -449,12 +511,14 @@ export function PlayView({
             {/* Regenerate */}
             <button
               type="button"
-              disabled={isStreaming || isIronman || campaign.turn_index === 0 || actionBusy}
+              disabled={isGuest || isStreaming || isIronman || campaign.turn_index === 0 || actionBusy}
               onClick={() => onRegenerate(toneCue || null)}
               title={
-                isIronman
-                  ? 'Permanently locked in Ironman difficulty'
-                  : 'Rewind and re-stream the last player intent'
+                isGuest
+                  ? 'Host-only in multiplayer'
+                  : isIronman
+                    ? 'Permanently locked in Ironman difficulty'
+                    : 'Rewind and re-stream the last player intent'
               }
               className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-parchment-200 transition hover:border-obsidian-500 disabled:opacity-40"
             >
@@ -597,35 +661,37 @@ export function PlayView({
           </div>
         </div>
 
-        {/* Optional Tone Cue & Continuity Seed Row */}
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <select
-            value={toneCue}
-            onChange={(e) => setToneCue(e.target.value)}
-            className="rounded-md border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-parchment-300 focus:border-amber-500 focus:outline-none"
-          >
-            {TONE_CUES.map((c) => (
-              <option key={c.id} value={c.id}>
-                Tone: {c.label}
-              </option>
-            ))}
-          </select>
-
-          {chronicles.length > 0 && (
+        {/* Optional Tone Cue & Continuity Seed Row (Host / Solo only) */}
+        {!isGuest && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
             <select
-              value={selectedContinuityId ?? ''}
-              onChange={(e) => onSelectContinuityId(e.target.value || null)}
+              value={toneCue}
+              onChange={(e) => setToneCue(e.target.value)}
               className="rounded-md border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-parchment-300 focus:border-amber-500 focus:outline-none"
             >
-              <option value="">Continuity Seed: None</option>
-              {chronicles.map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  World Seed: {ch.campaign_title}
+              {TONE_CUES.map((c) => (
+                <option key={c.id} value={c.id}>
+                  Tone: {c.label}
                 </option>
               ))}
             </select>
-          )}
-        </div>
+
+            {chronicles.length > 0 && (
+              <select
+                value={selectedContinuityId ?? ''}
+                onChange={(e) => onSelectContinuityId(e.target.value || null)}
+                className="rounded-md border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-parchment-300 focus:border-amber-500 focus:outline-none"
+              >
+                <option value="">Continuity Seed: None</option>
+                {chronicles.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    World Seed: {ch.campaign_title}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
 
         {/* Action Composer */}
         <form onSubmit={handleSubmit} className="flex items-end gap-2">
@@ -639,29 +705,51 @@ export function PlayView({
                 void handleSubmit();
               }
             }}
-            disabled={isStreaming}
-            placeholder="Describe what you attempt..."
+            disabled={isStreaming || isGuestWaitingInCombat}
+            placeholder={
+              isGuestWaitingInCombat
+                ? 'Waiting for your turn in combat initiative...'
+                : isGuest && isCombatStrict
+                  ? 'Describe your combat turn action...'
+                  : isGuest
+                    ? 'Queue your party intent for this turn...'
+                    : hasConnectedGuests && !isCombatStrict
+                      ? 'Queue your intent alongside your party (then Resolve Party Turn)...'
+                      : 'Describe what you attempt...'
+            }
             className="min-w-0 flex-1 resize-none rounded-xl border border-obsidian-700 bg-obsidian-950 px-3 py-2 text-sm text-parchment-100 placeholder:text-parchment-400 focus:border-amber-500 focus:outline-none disabled:opacity-50 sm:px-3.5 sm:py-2.5"
           />
 
           {isStreaming ? (
-            <button
-              type="button"
-              disabled={isCancelling}
-              onClick={onCancelGeneration}
-              className="touch-target inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-red-600 px-3.5 sm:px-4 text-sm font-semibold text-white transition hover:bg-red-500 disabled:opacity-50"
-            >
-              <Square className="h-4 w-4 fill-current" />
-              {isCancelling ? 'Stopping...' : 'Stop'}
-            </button>
+            isGuest ? (
+              <div className="inline-flex h-11 shrink-0 items-center rounded-xl border border-sky-500/40 bg-sky-500/15 px-3 text-xs font-semibold text-sky-200">
+                Streaming...
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={isCancelling}
+                onClick={onCancelGeneration}
+                className="touch-target inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-red-600 px-3.5 sm:px-4 text-sm font-semibold text-white transition hover:bg-red-500 disabled:opacity-50"
+              >
+                <Square className="h-4 w-4 fill-current" />
+                {isCancelling ? 'Stopping...' : 'Stop'}
+              </button>
+            )
           ) : (
             <button
               type="submit"
-              disabled={!input.trim()}
+              disabled={!input.trim() || isGuestWaitingInCombat}
               className="touch-target inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 sm:px-4 text-sm font-semibold text-obsidian-950 transition hover:bg-amber-400 disabled:opacity-40"
             >
               <Send className="h-4 w-4" />
-              Act
+              {isGuest
+                ? isCombatStrict
+                  ? 'Submit Turn'
+                  : 'Queue'
+                : hasConnectedGuests && !isCombatStrict
+                  ? 'Queue'
+                  : 'Act'}
             </button>
           )}
         </form>
@@ -783,6 +871,11 @@ function describeMechanicalEvent(ev: GameEvent): { text: string; tone: string } 
       return {
         text: `${p.completed ? '✓ Quest Complete' : '📜 Quest'}: ${p.quest}`,
         tone: 'border-sky-500/40 bg-sky-500/10 text-sky-200',
+      };
+    case 'party_member_joined':
+      return {
+        text: `🛡 ${p.character.name} (${formatSnakeLabel(p.character.class)}) joined the party`,
+        tone: 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200',
       };
     default:
       return null;

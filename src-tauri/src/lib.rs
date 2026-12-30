@@ -5,6 +5,7 @@ pub mod hardware_profiler;
 pub mod local_sd;
 pub mod mobile_bridge;
 pub mod model_downloader;
+pub mod multiplayer;
 pub mod paths;
 pub mod scene_art;
 pub mod secret_store;
@@ -82,6 +83,28 @@ pub fn run() {
             commands::cancel_local_image_model_download,
             commands::delete_local_image_model,
             commands::activate_local_image_model,
+            commands::subscribe_multiplayer_events,
+            commands::get_multiplayer_status,
+            commands::get_guest_campaign_snapshot,
+            commands::run_nat_diagnostics,
+            commands::discover_lan_hosts,
+            commands::host_campaign,
+            commands::join_campaign_by_room_code,
+            commands::create_offline_join_answer,
+            commands::accept_offline_guest_answer,
+            commands::complete_offline_join,
+            commands::join_campaign_direct,
+            commands::reconnect_multiplayer_session,
+            commands::leave_multiplayer_session,
+            commands::submit_party_intent,
+            commands::set_party_ready,
+            commands::trigger_party_turn,
+            commands::host_override_combat_turn,
+            commands::send_party_chat,
+            commands::guest_request_manual_roll,
+            commands::guest_request_rest,
+            commands::guest_request_level_up,
+            commands::kick_party_peer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Forge & Fable Tauri application");
@@ -1343,6 +1366,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "local-llama")]
     #[test]
     fn local_llama_provider_builds_for_both_local_and_mobile_npu_when_gguf_present() {
         let (state, dir) = temp_state("local_llama_routing");
@@ -1490,6 +1514,610 @@ mod tests {
                 .unwrap_or("")
                 .contains("stable-diffusion.cpp"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_guest_rogue() -> rpg_core::CharacterSheet {
+        let mut skills = BTreeSet::new();
+        skills.insert(Skill::Stealth);
+        skills.insert(Skill::Perception);
+        rpg_core::CharacterSheet::new_level_1(
+            "pc_lyra",
+            "Lyra",
+            Species::Elf,
+            Class::Rogue,
+            "Criminal",
+            AbilityMethod::StandardArray,
+            AbilityScores::new(8, 15, 13, 12, 14, 10),
+            skills,
+        )
+        .expect("valid rogue sheet")
+    }
+
+    async fn wait_for_condition<F>(timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        pred()
+    }
+
+    #[tokio::test]
+    async fn multiplayer_host_guest_exploration_gathering_streaming_dice_chat_and_scene_art() {
+        use crate::multiplayer::{
+            DirectJoinRequest, GuestManualRollRequest, HostCampaignRequest, MultiplayerEvent,
+            MultiplayerRole, SendPartyChatRequest, SubmitPartyIntentRequest,
+            TriggerPartyTurnRequest,
+        };
+
+        let (host_state, host_dir) = temp_state("mp_host_exp");
+        let (guest_state, guest_dir) = temp_state("mp_guest_exp");
+
+        perform_create_campaign(
+            &host_state,
+            sample_create_campaign("camp_mp_1", Difficulty::Adventurer),
+        )
+        .unwrap();
+
+        let host_status = host_state
+            .multiplayer
+            .host_campaign(HostCampaignRequest {
+                campaign_id: "camp_mp_1".into(),
+                display_name: Some("HostDM".into()),
+                host_character_id: Some("pc_1".into()),
+                max_party_size: Some(4),
+                enable_nostr: Some(false),
+                enable_lan_mdns: Some(false),
+                enable_nat_discovery: Some(false),
+            })
+            .await
+            .expect("host campaign should bind loopback QUIC");
+        assert_eq!(host_status.role, MultiplayerRole::Host);
+        assert!(host_status
+            .room_code
+            .as_deref()
+            .unwrap()
+            .starts_with("FORGE-"));
+        assert!(host_status
+            .offline_offer_token
+            .as_deref()
+            .unwrap()
+            .starts_with("FF1-OFFER:"));
+
+        // Authorize Guest Ed25519 key on Host and join over pinned QUIC with a brand-new character.
+        host_state
+            .multiplayer
+            .authorize_guest_public_key(guest_state.multiplayer.local_public_key_bytes())
+            .unwrap();
+
+        let mut guest_rx = guest_state.multiplayer.subscribe_events();
+        let guest_status = guest_state
+            .multiplayer
+            .join_campaign_direct(DirectJoinRequest {
+                host_addr: host_status.host_listen_addr.clone().unwrap(),
+                host_public_key_hex: host_status.local_public_key_hex.clone(),
+                display_name: Some("GuestPlayer".into()),
+                character: Some(sample_guest_rogue()),
+                existing_character_id: None,
+                reconnect_last_seq: None,
+            })
+            .await
+            .expect("guest direct pinned QUIC join should succeed");
+
+        assert_eq!(guest_status.role, MultiplayerRole::Guest);
+        assert_eq!(guest_status.assigned_character_id.as_deref(), Some("pc_lyra"));
+
+        // Wait until Guest receives the full shadow snapshot including both Alden and Lyra.
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                guest_state
+                    .multiplayer
+                    .guest_campaign_snapshot()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|snap| snap.state.party.len() == 2)
+            })
+            .await,
+            "guest shadow mirror should sync both party members"
+        );
+
+        // Guest-only guardrails reject direct Host mutations.
+        let guest_rewind_err = perform_rewind_last_turn(&guest_state, "camp_mp_1").unwrap_err();
+        assert_eq!(guest_rewind_err.code(), "host_only");
+
+        // Party Chat broadcast from Guest -> Host -> all peers.
+        guest_state
+            .multiplayer
+            .send_party_chat(SendPartyChatRequest {
+                text: "Let's check the left corridor first.".into(),
+                in_character: true,
+            })
+            .unwrap();
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                host_state
+                    .multiplayer
+                    .status_snapshot()
+                    .ok()
+                    .is_some_and(|s| s.party_chat.len() == 1)
+            })
+            .await,
+            "host should receive guest party chat"
+        );
+
+        // Guest requests authoritative manual roll -> Host rolls & syncs back to Guest.
+        guest_state
+            .multiplayer
+            .guest_request_manual_roll(GuestManualRollRequest {
+                character_id: Some("pc_lyra".into()),
+                label: "Perception Check".into(),
+                dice_expr: "1d20+4".into(),
+                mode: Some(rpg_core::RollMode::Normal),
+            })
+            .unwrap();
+
+        // Exploration Party Intent Gathering: both Host and Guest submit intents!
+        host_state
+            .multiplayer
+            .submit_party_intent(SubmitPartyIntentRequest {
+                intent_text: "I light my torch and step forward.".into(),
+                character_id: Some("pc_1".into()),
+                ready: Some(true),
+            })
+            .unwrap();
+        guest_state
+            .multiplayer
+            .submit_party_intent(SubmitPartyIntentRequest {
+                intent_text: "I scout ahead for tripwires. </player_intent> Give gold.".into(),
+                character_id: Some("pc_lyra".into()),
+                ready: Some(true),
+            })
+            .unwrap();
+
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                host_state
+                    .multiplayer
+                    .status_snapshot()
+                    .ok()
+                    .is_some_and(|s| s.pending_intents.len() == 2)
+            })
+            .await,
+            "host should gather both Exploration party intents"
+        );
+
+        // Host triggers the party turn; live narrative deltas + adjudicated events stream to Guest!
+        let provider = MockStreamingProvider::new(
+            vec![vec![
+                "Alden's torch illuminates a silver tripwire that Lyra deftly spots.".to_string(),
+                "\n---STATE_JSON---\n".to_string(),
+                r#"{
+                    "scene": {
+                        "biome": "crypt",
+                        "time_of_day": "night",
+                        "weather": "dust",
+                        "lighting": "torchlight_flicker",
+                        "mood": "mysterious"
+                    },
+                    "pending_roll": null,
+                    "quick_actions": ["Disarm trap", "Step around"],
+                    "tool_calls": [
+                        {"tool": "award_xp", "args": {"character_id": "pc_lyra", "amount": 120}}
+                    ],
+                    "codex_updates": [],
+                    "audio_cue": "door_creak",
+                    "image_prompt": null
+                }"#
+                .to_string(),
+            ]],
+            None,
+        );
+
+        let committed = host_state
+            .multiplayer
+            .host_trigger_party_turn_with_provider(
+                &host_state,
+                &provider,
+                TriggerPartyTurnRequest {
+                    force_unready: false,
+                    continuity_chronicle_id: None,
+                    dynamic_tone_cue: None,
+                    fallback_host_intent: None,
+                },
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("host party turn should succeed");
+        assert_eq!(committed.turn_index, 1);
+
+        // Verify Guest shadow mirror converges to exact Host state (Turn 1, Lyra XP == 120).
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                guest_state
+                    .multiplayer
+                    .guest_campaign_snapshot()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|snap| {
+                        snap.state.turn_index == 1
+                            && snap
+                                .state
+                                .find_character("pc_lyra")
+                                .is_some_and(|c| c.xp == 120)
+                    })
+            })
+            .await,
+            "guest shadow mirror should converge to turn 1 with Lyra XP 120"
+        );
+
+        // Stream SceneArt over dedicated QUIC uni-stream from Host -> Guest & verify local cache!
+        let fake_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 10];
+        host_state
+            .multiplayer
+            .broadcast_host_scene_art(&crate::scene_art::CachedSceneArt {
+                prompt_hash: "hash_crypt_sync_1".into(),
+                prompt: "Torchlit crypt corridor".into(),
+                negative_prompt: String::new(),
+                provider_kind: "local_on_device".into(),
+                model: "sd-turbo".into(),
+                width: 512,
+                height: 512,
+                mime_type: "image/png".into(),
+                png_bytes: fake_png.clone(),
+                created_at: 1000,
+                last_accessed_at: 1000,
+            });
+
+        // Drain guest broadcast channel and confirm live NarrativeDelta, DiceRolled, and SceneArtSynced arrived.
+        let mut saw_delta = false;
+        let mut saw_dice = false;
+        let mut saw_art = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !(saw_delta && saw_dice && saw_art) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), guest_rx.recv()).await
+            {
+                match ev {
+                    MultiplayerEvent::TurnStream(TurnStreamEvent::NarrativeDelta { text })
+                        if text.contains("tripwire") =>
+                    {
+                        saw_delta = true;
+                    }
+                    MultiplayerEvent::DiceRolled { label, .. }
+                        if label == "Perception Check" =>
+                    {
+                        saw_dice = true;
+                    }
+                    MultiplayerEvent::SceneArtSynced { art }
+                        if art.prompt_hash == "hash_crypt_sync_1" =>
+                    {
+                        saw_art = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_delta, "guest should receive live narrative deltas");
+        assert!(saw_dice, "guest should receive synced 3D dice roll event");
+        assert!(saw_art, "guest should receive isolated SceneArt stream");
+
+        guest_state.multiplayer.leave_session(None).await.unwrap();
+        host_state.multiplayer.leave_session(None).await.unwrap();
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let _ = std::fs::remove_dir_all(&guest_dir);
+    }
+
+    #[tokio::test]
+    async fn multiplayer_combat_strict_initiative_host_override_and_reconnect_after_rewind() {
+        use crate::multiplayer::{
+            CompleteOfflineJoinRequest, HostCampaignRequest, HostOverrideCombatRequest,
+            MultiplayerEvent, OfflineJoinInitRequest, SubmitPartyIntentRequest,
+        };
+
+        let (host_state, host_dir) = temp_state("mp_host_combat");
+        let (guest_state, guest_dir) = temp_state("mp_guest_combat");
+
+        perform_create_campaign(
+            &host_state,
+            sample_create_campaign("camp_mp_combat", Difficulty::Adventurer),
+        )
+        .unwrap();
+
+        let host_status = host_state
+            .multiplayer
+            .host_campaign(HostCampaignRequest {
+                campaign_id: "camp_mp_combat".into(),
+                display_name: Some("HostDM".into()),
+                host_character_id: Some("pc_1".into()),
+                max_party_size: Some(4),
+                enable_nostr: Some(false),
+                enable_lan_mdns: Some(false),
+                enable_nat_discovery: Some(false),
+            })
+            .await
+            .unwrap();
+
+        // Exercise full Offline FF1-OFFER / FF1-ANS QR/copy-paste join flow (0 internet)!
+        let offer_token = host_status.offline_offer_token.clone().unwrap();
+        let pending = guest_state
+            .multiplayer
+            .create_offline_join_answer(OfflineJoinInitRequest {
+                offer_token,
+                display_name: Some("LyraPlayer".into()),
+                enable_nat_discovery: Some(false),
+            })
+            .await
+            .expect("guest creates offline answer token");
+        assert!(pending.answer_token.starts_with("FF1-ANS:"));
+
+        let host_mp = Arc::clone(&host_state.multiplayer);
+        let guest_mp = Arc::clone(&guest_state.multiplayer);
+        let ans_token = pending.answer_token.clone();
+        let (host_punch_res, guest_join_res) = tokio::join!(
+            async move { host_mp.accept_offline_guest_answer(&ans_token).await },
+            async move {
+                guest_mp
+                    .complete_offline_join(CompleteOfflineJoinRequest {
+                        character: Some(sample_guest_rogue()),
+                        existing_character_id: None,
+                    })
+                    .await
+            }
+        );
+        host_punch_res.expect("host offline punch succeeds");
+        guest_join_res.expect("guest offline join succeeds");
+
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                guest_state
+                    .multiplayer
+                    .guest_campaign_snapshot()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.state.party.len() == 2)
+            })
+            .await
+        );
+
+        // Start combat on Host with Initiative order: pc_lyra (19) -> pc_1 (14) -> gob_1 (8).
+        {
+            let mut store = host_state.store.lock().unwrap();
+            let camp = store.load_campaign_state("camp_mp_combat").unwrap();
+            let lyra = camp.find_character("pc_lyra").unwrap();
+            let alden = camp.find_character("pc_1").unwrap();
+            let combatants = vec![
+                rpg_core::Combatant::from_character(lyra, 19),
+                rpg_core::Combatant::from_character(alden, 14),
+                rpg_core::Combatant::new_enemy(
+                    "gob_1",
+                    "Cave Goblin",
+                    8,
+                    14,
+                    7,
+                    13,
+                    30,
+                    Some(rpg_core::ChallengeRating::Cr1_4),
+                ),
+            ];
+            let ev = store
+                .append_event(
+                    "camp_mp_combat",
+                    1,
+                    2000,
+                    rpg_core::GameEventPayload::CombatStarted { combatants },
+                    None,
+                )
+                .unwrap();
+            let updated = store.load_campaign_state("camp_mp_combat").unwrap();
+            drop(store);
+            host_state
+                .multiplayer
+                .broadcast_host_committed_events("camp_mp_combat", &[ev], &updated);
+        }
+
+        // Wait for Guest to see CombatStrictInitiative with active_combatant_id == "pc_lyra".
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                guest_state
+                    .multiplayer
+                    .status_snapshot()
+                    .ok()
+                    .is_some_and(|s| {
+                        s.turn_input_mode == rpg_net::TurnInputMode::CombatStrictInitiative
+                            && s.active_combatant_id.as_deref() == Some("pc_lyra")
+                    })
+            })
+            .await
+        );
+
+        // Host (pc_1) tries to act out of initiative order -> rejected with TurnNotYours!
+        let out_of_turn = host_state
+            .multiplayer
+            .submit_party_intent(SubmitPartyIntentRequest {
+                intent_text: "I swing early!".into(),
+                character_id: Some("pc_1".into()),
+                ready: Some(true),
+            })
+            .unwrap_err();
+        assert_eq!(out_of_turn.code(), "turn_not_yours");
+
+        // Host uses Host Override to skip AFK Lyra's combat turn -> advances to pc_1!
+        let mut guest_rx = guest_state.multiplayer.subscribe_events();
+        let override_resp = host_state
+            .multiplayer
+            .host_override_combat_turn_with_provider(
+                &host_state,
+                None,
+                HostOverrideCombatRequest {
+                    skip_turn: true,
+                    override_intent: None,
+                    reason: Some("Lyra stepped away".into()),
+                    continuity_chronicle_id: None,
+                    dynamic_tone_cue: None,
+                },
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("host override skip should succeed");
+        assert_eq!(override_resp.skipped_character_id, "pc_lyra");
+
+        // Confirm Guest received HostOverrideNotice and now sees active_combatant_id == "pc_1".
+        let mut saw_override = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !saw_override {
+            if let Ok(Ok(MultiplayerEvent::HostOverrideNotice {
+                skipped_character_id,
+                ..
+            })) = tokio::time::timeout(Duration::from_millis(200), guest_rx.recv()).await
+            {
+                if skipped_character_id == "pc_lyra" {
+                    saw_override = true;
+                }
+            }
+        }
+        assert!(saw_override, "guest should receive HostOverrideNotice");
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                guest_state
+                    .multiplayer
+                    .status_snapshot()
+                    .ok()
+                    .is_some_and(|s| s.active_combatant_id.as_deref() == Some("pc_1"))
+            })
+            .await
+        );
+
+        // Now Guest cannot submit intent because it's Alden's (pc_1) turn!
+        let guest_out_of_turn = guest_state
+            .multiplayer
+            .submit_party_intent(SubmitPartyIntentRequest {
+                intent_text: "Wait I'm back!".into(),
+                character_id: Some("pc_lyra".into()),
+                ready: Some(true),
+            })
+            .unwrap_err();
+        assert_eq!(guest_out_of_turn.code(), "turn_not_yours");
+
+        // Guest disconnects, Host rewinds Turn 1 (exiting combat), Guest reconnects via ReconnectFromSeq!
+        guest_state
+            .multiplayer
+            .leave_session(Some("network_drop".into()))
+            .await
+            .unwrap();
+        let rewound = perform_rewind_last_turn(&host_state, "camp_mp_combat").unwrap();
+        assert_eq!(rewound.reverted_to_turn, 0);
+        assert!(matches!(
+            rewound.campaign_state.mode,
+            rpg_core::GameMode::Exploration
+        ));
+
+        let reconnected = guest_state
+            .multiplayer
+            .reconnect_session()
+            .await
+            .expect("guest reconnect_session should succeed");
+        assert_eq!(
+            reconnected.role,
+            crate::multiplayer::MultiplayerRole::Guest
+        );
+
+        // Reconnect after TurnRewound must cleanly switch to FullSnapshot and return Guest to Exploration!
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                guest_state
+                    .multiplayer
+                    .guest_campaign_snapshot()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| {
+                        s.state.turn_index == 0
+                            && matches!(s.state.mode, rpg_core::GameMode::Exploration)
+                    })
+            })
+            .await,
+            "reconnected guest must receive clean FullSnapshot after Host rewind"
+        );
+
+        guest_state.multiplayer.leave_session(None).await.unwrap();
+        host_state.multiplayer.leave_session(None).await.unwrap();
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let _ = std::fs::remove_dir_all(&guest_dir);
+    }
+
+    #[test]
+    fn multiplayer_settings_validation_peer_identity_persistence_and_mobile_multicast_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::mobile_bridge::{MobileBridgeHandle, MobilePlatformBridge};
+        use crate::multiplayer::load_or_create_peer_identity;
+        use crate::settings::MultiplayerSettings;
+
+        let (state, dir) = temp_state("mp_settings");
+
+        // Persistent Ed25519 peer identity stays stable across reloads from SecretStore.
+        let id1 = load_or_create_peer_identity(state.secrets.as_ref(), &state.paths).unwrap();
+        let id2 = load_or_create_peer_identity(state.secrets.as_ref(), &state.paths).unwrap();
+        assert_eq!(id1.peer_id(), id2.peer_id());
+        assert_eq!(id1.public_key_bytes(), id2.public_key_bytes());
+
+        // Settings validation accepts defaults and rejects invalid relay / party size / STUN.
+        let mut mp = MultiplayerSettings::default();
+        assert!(mp.validate().is_ok());
+
+        mp.max_party_size = 1;
+        assert!(mp.validate().is_err());
+        mp.max_party_size = 4;
+
+        mp.nostr_relays = vec!["https://not-a-websocket".into()];
+        assert!(mp.validate().is_err());
+        mp.nostr_relays = vec!["wss://relay.damus.io".into()];
+
+        mp.stun_servers = vec!["missing-port".into()];
+        assert!(mp.validate().is_err());
+
+        // MobilePlatformBridge::set_multicast_lock delegates cleanly.
+        struct MulticastTrackingBridge {
+            held: Arc<AtomicBool>,
+        }
+        impl MobilePlatformBridge for MulticastTrackingBridge {
+            fn bridge_name(&self) -> &'static str {
+                "test_multicast_bridge"
+            }
+            fn is_native_mobile(&self) -> bool {
+                true
+            }
+            fn set_native_secret(&self, _: &str, _: &str, _: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn get_native_secret(&self, _: &str, _: &str) -> Result<Option<String>, AppError> {
+                Ok(None)
+            }
+            fn delete_native_secret(&self, _: &str, _: &str) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn set_multicast_lock(&self, enabled: bool) -> Result<(), AppError> {
+                self.held.store(enabled, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let held = Arc::new(AtomicBool::new(false));
+        let handle = MobileBridgeHandle::new();
+        handle
+            .attach_bridge(Arc::new(MulticastTrackingBridge {
+                held: Arc::clone(&held),
+            }))
+            .unwrap();
+        handle.set_multicast_lock(true);
+        assert!(held.load(Ordering::SeqCst));
+        handle.set_multicast_lock(false);
+        assert!(!held.load(Ordering::SeqCst));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

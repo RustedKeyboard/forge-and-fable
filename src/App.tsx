@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  Crown,
   Flame,
   Lock,
+  MessageSquare,
   PanelRight,
   Plus,
   ScrollText,
   Settings,
   Smartphone,
   Swords,
+  Users,
 } from 'lucide-react';
 import type {
   AudioSettings,
@@ -17,7 +20,12 @@ import type {
   CampaignState,
   CharacterSheet,
   CodexEntry,
+  GuestCampaignSnapshot,
+  LevelUpReport,
   LevelUpSpec,
+  MultiplayerEvent,
+  MultiplayerSettings,
+  MultiplayerStatusSnapshot,
   PendingRoll,
   PublicSettingsView,
   RollMode,
@@ -27,7 +35,13 @@ import type {
   UsageStats,
   WorldChronicle,
 } from './types/ipc';
-import { formatError, formatSnakeLabel } from './lib/srd';
+import {
+  abilityModifier,
+  formatError,
+  formatSnakeLabel,
+  getClassInfo,
+  proficiencyBonus,
+} from './lib/srd';
 import { api, isTauriRuntime } from './lib/tauri';
 import { audioEngine } from './lib/audioEngine';
 import { PlayView } from './components/play/PlayView';
@@ -40,6 +54,8 @@ import { SettingsModal, type SettingsTab } from './components/settings/SettingsM
 import { TokenBudgetMeter } from './components/shared/TokenBudgetMeter';
 import { AudioControl } from './components/audio/AudioControl';
 import type { ActiveDiceRoll } from './components/dice/DiceTray3D';
+import { MultiplayerModal } from './components/multiplayer/MultiplayerModal';
+import { PartyChatDrawer } from './components/multiplayer/PartyChatDrawer';
 
 type MainTab = 'play' | 'forge' | 'chronicle';
 
@@ -51,6 +67,21 @@ const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   dice_3d_enabled: true,
 };
 
+const DEFAULT_MP_SETTINGS: MultiplayerSettings = {
+  display_name: 'Adventurer',
+  max_party_size: 4,
+  enable_lan_mdns: true,
+  enable_upnp_nat_pmp: true,
+  enable_nostr_signaling: true,
+  nostr_relays: ['wss://relay.damus.io', 'wss://nos.lol', 'wss://relay.primal.net'],
+  stun_servers: [
+    'stun.l.google.com:19302',
+    'stun.cloudflare.com:3478',
+    'stun1.l.google.com:19302',
+  ],
+  auto_sync_scene_art: true,
+};
+
 const EMPTY_USAGE: UsageStats = {
   prompt_tokens: 0,
   completion_tokens: 0,
@@ -58,6 +89,22 @@ const EMPTY_USAGE: UsageStats = {
   estimated_cost_usd: null,
   usage_estimated: false,
 };
+
+function buildGuestCampaignSnapshot(guest: GuestCampaignSnapshot): CampaignSnapshotResponse {
+  return {
+    state: guest.state,
+    events: guest.active_events,
+    codex: [],
+    tiered_memory: {
+      hot_window_turns: 6,
+      hot_events: [],
+      warm_summaries: [],
+      cold_codex: [],
+      estimated_tokens: 0,
+    },
+    session_usage: EMPTY_USAGE,
+  };
+}
 
 export function App() {
   const [campaigns, setCampaigns] = useState<CampaignRecord[]>([]);
@@ -95,8 +142,44 @@ export function App() {
   const [aiArtError, setAiArtError] = useState<string | null>(null);
   const artReqCounterRef = useRef(0);
 
+  // Milestone 6D: Zero-Relay P2P Multiplayer state
+  const [multiplayerStatus, setMultiplayerStatus] = useState<MultiplayerStatusSnapshot | null>(null);
+  const [guestSnapshot, setGuestSnapshot] = useState<CampaignSnapshotResponse | null>(null);
+  const [showMultiplayerModal, setShowMultiplayerModal] = useState(false);
+  const [showPartyChat, setShowPartyChat] = useState(false);
+  const [partyChatUnread, setPartyChatUnread] = useState(0);
+  const [hostOverrideNotice, setHostOverrideNotice] = useState<string | null>(null);
+  const [canReconnectGuest, setCanReconnectGuest] = useState(false);
+
+  const showPartyChatRef = useRef(false);
+  const isLocalStreamActiveRef = useRef(false);
+  const lastLocalDiceSigRef = useRef<{ sig: string; at: number } | null>(null);
+  const multiplayerStatusRef = useRef<MultiplayerStatusSnapshot | null>(null);
+  const snapshotRef = useRef<CampaignSnapshotResponse | null>(null);
+  const guestSnapshotRef = useRef<CampaignSnapshotResponse | null>(null);
+
+  useEffect(() => {
+    showPartyChatRef.current = showPartyChat;
+    if (showPartyChat) setPartyChatUnread(0);
+  }, [showPartyChat]);
+
+  useEffect(() => {
+    multiplayerStatusRef.current = multiplayerStatus;
+  }, [multiplayerStatus]);
+
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
+
+  useEffect(() => {
+    guestSnapshotRef.current = guestSnapshot;
+  }, [guestSnapshot]);
+
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [initializing, setInitializing] = useState(true);
+
+  const isGuestSession = multiplayerStatus?.role === 'guest';
+  const effectiveSnapshot = isGuestSession && guestSnapshot ? guestSnapshot : snapshot;
 
   const refreshChronicles = useCallback(async () => {
     try {
@@ -134,9 +217,9 @@ export function App() {
   }, [settingsView?.settings.audio]);
 
   // Keep biome ambience crossfaded to active campaign scene
-  const currentScene = snapshot?.state.current_scene ?? null;
+  const currentScene = effectiveSnapshot?.state.current_scene ?? null;
   useEffect(() => {
-    if (currentScene && !showWizard) {
+    if (currentScene && (!showWizard || isGuestSession)) {
       audioEngine.setSceneAmbience(currentScene);
     } else {
       audioEngine.stopAmbience();
@@ -148,6 +231,7 @@ export function App() {
     currentScene?.lighting,
     currentScene?.time_of_day,
     showWizard,
+    isGuestSession,
   ]);
 
   const requestSceneArt = useCallback(
@@ -180,9 +264,9 @@ export function App() {
     [],
   );
 
-  // Instant SQLite cache check whenever scene or image prompt changes
+  // Instant SQLite cache check whenever scene or image prompt changes (Solo / Host only; Guests receive SceneArtSynced)
   useEffect(() => {
-    if (!currentScene || showWizard) return;
+    if (!currentScene || showWizard || isGuestSession) return;
     let alive = true;
     setAiArtError(null);
     api
@@ -214,6 +298,7 @@ export function App() {
     currentScene?.mood,
     lastImagePrompt,
     showWizard,
+    isGuestSession,
     settingsView?.settings.image_art.enabled,
     settingsView?.settings.image_art.provider_kind,
     settingsView?.settings.image_art.auto_generate_on_turn,
@@ -257,6 +342,311 @@ export function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  const syncGuestSnapshotFromBackend = useCallback(async () => {
+    try {
+      const guestSnap = await api.getGuestCampaignSnapshot();
+      if (guestSnap) {
+        setGuestSnapshot(buildGuestCampaignSnapshot(guestSnap));
+        const assigned = multiplayerStatusRef.current?.assigned_character_id;
+        if (assigned) {
+          setActiveCharacterId(assigned);
+        } else if (guestSnap.state.party[0]?.id) {
+          setActiveCharacterId(guestSnap.state.party[0].id);
+        }
+        setShowWizard(false);
+        setMainTab('play');
+      }
+    } catch {
+      // ignore transient guest snapshot read failures
+    }
+  }, []);
+
+  // Subscribe once to live P2P Multiplayer events over Tauri IPC Channel
+  useEffect(() => {
+    let alive = true;
+
+    const resolveActorName = (actorId: string): string | undefined => {
+      const state =
+        multiplayerStatusRef.current?.role === 'guest'
+          ? guestSnapshotRef.current?.state
+          : snapshotRef.current?.state;
+      const partyMatch = state?.party.find((c) => c.id === actorId);
+      if (partyMatch) return partyMatch.name;
+      if (state?.mode.mode === 'combat') {
+        const comb = state.mode.combatants.find((c) => c.id === actorId);
+        if (comb) return comb.name;
+      }
+      return undefined;
+    };
+
+    const onMpEvent = (ev: MultiplayerEvent) => {
+      if (!alive) return;
+      switch (ev.event) {
+        case 'sessionStarted': {
+          const next = ev.data.status;
+          setMultiplayerStatus(next);
+          setCanReconnectGuest(false);
+          setHostOverrideNotice(null);
+          if (next.role === 'guest') {
+            setAiArt(null);
+            if (next.assigned_character_id) {
+              setActiveCharacterId(next.assigned_character_id);
+            }
+            void syncGuestSnapshotFromBackend();
+          }
+          break;
+        }
+        case 'sessionClosed': {
+          const wasGuest = multiplayerStatusRef.current?.role === 'guest';
+          if (wasGuest) {
+            setCanReconnectGuest(true);
+            setGuestSnapshot(null);
+            setIsStreaming(false);
+            setStreamingText('');
+            setStreamingStatus(null);
+            setStreamingTurnIndex(null);
+          }
+          setLastParseWarning(`Multiplayer session closed: ${ev.data.reason}`);
+          void api
+            .getMultiplayerStatus()
+            .then((s) => {
+              if (alive) setMultiplayerStatus(s);
+            })
+            .catch(() => {});
+          break;
+        }
+        case 'natUpdated': {
+          setMultiplayerStatus((prev) =>
+            prev ? { ...prev, nat_report: ev.data.report } : prev,
+          );
+          break;
+        }
+        case 'rosterUpdated': {
+          setMultiplayerStatus((prev) =>
+            prev ? { ...prev, roster: ev.data.roster } : prev,
+          );
+          break;
+        }
+        case 'intentQueueUpdated': {
+          setMultiplayerStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  current_turn_index: ev.data.turn_index,
+                  turn_input_mode: ev.data.mode,
+                  pending_intents: ev.data.intents,
+                  active_combatant_id: ev.data.active_combatant_id,
+                }
+              : prev,
+          );
+          break;
+        }
+        case 'partyChatReceived': {
+          const msg = ev.data.message;
+          const localPeer = multiplayerStatusRef.current?.local_peer_id;
+          setMultiplayerStatus((prev) => {
+            if (!prev) return prev;
+            if (prev.party_chat.some((m) => m.message_id === msg.message_id)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              party_chat: [...prev.party_chat.slice(-199), msg],
+            };
+          });
+          if (!showPartyChatRef.current && msg.sender_peer_id !== localPeer) {
+            setPartyChatUnread((c) => c + 1);
+          }
+          break;
+        }
+        case 'turnStream': {
+          if (isLocalStreamActiveRef.current) break;
+          const tev = ev.data;
+          switch (tev.event) {
+            case 'started':
+              setIsStreaming(true);
+              setIsCancelling(false);
+              setStreamingTurnIndex(tev.data.turn_index);
+              setStreamingText('');
+              setStreamingStatus('Host is narrating...');
+              setHostOverrideNotice(null);
+              break;
+            case 'narrativeDelta':
+              setIsStreaming(true);
+              setStreamingText((prev) => prev + tev.data.text);
+              break;
+            case 'status':
+              setStreamingStatus(tev.data.message);
+              break;
+            case 'adjudicated':
+              setLastEngineNotes(tev.data.engine_events);
+              setLastRejectedTools(tev.data.rejected_tool_calls);
+              break;
+            case 'cancelled':
+              setIsStreaming(false);
+              setStreamingText('');
+              setStreamingStatus(null);
+              setStreamingTurnIndex(null);
+              setLastParseWarning('Host stopped narrative generation.');
+              break;
+            case 'error':
+              setIsStreaming(false);
+              setStreamingText('');
+              setStreamingStatus(null);
+              setStreamingTurnIndex(null);
+              setGlobalError(`[${tev.data.code}] ${tev.data.message}`);
+              break;
+            case 'completed':
+              setIsStreaming(false);
+              setStreamingText('');
+              setStreamingStatus(null);
+              setStreamingTurnIndex(null);
+              break;
+          }
+          break;
+        }
+        case 'diceRolled': {
+          const { actor_id, label, outcome } = ev.data;
+          const sig = `${label}:${outcome.total}:${outcome.rolls.join(',')}`;
+          const lastLocal = lastLocalDiceSigRef.current;
+          if (lastLocal && lastLocal.sig === sig && Date.now() - lastLocal.at < 1000) {
+            break;
+          }
+          setActiveDiceRoll({
+            id: diceRollSeqRef.current++,
+            label,
+            outcome,
+            source: 'party',
+            actorName: resolveActorName(actor_id),
+          });
+          break;
+        }
+        case 'campaignStateSynced': {
+          setMultiplayerStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  last_synced_seq: Math.max(prev.last_synced_seq, ev.data.last_seq),
+                  current_turn_index: ev.data.state.turn_index,
+                }
+              : prev,
+          );
+          if (multiplayerStatusRef.current?.role === 'guest') {
+            setIsStreaming(false);
+            setStreamingText('');
+            setStreamingStatus(null);
+            setStreamingTurnIndex(null);
+            void syncGuestSnapshotFromBackend();
+          }
+          break;
+        }
+        case 'eventAppended': {
+          const { event: appendedEv, state: updatedState } = ev.data;
+          setMultiplayerStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  last_synced_seq: Math.max(prev.last_synced_seq, appendedEv.seq),
+                  current_turn_index: updatedState.turn_index,
+                }
+              : prev,
+          );
+          if (multiplayerStatusRef.current?.role === 'guest') {
+            setGuestSnapshot((prev) => {
+              const prevEvents = prev?.events ?? [];
+              const nextEvents = prevEvents.some((e) => e.seq === appendedEv.seq)
+                ? prevEvents
+                : [...prevEvents, appendedEv];
+              return {
+                state: updatedState,
+                events: nextEvents,
+                codex: prev?.codex ?? [],
+                tiered_memory: prev?.tiered_memory ?? {
+                  hot_window_turns: 6,
+                  hot_events: [],
+                  warm_summaries: [],
+                  cold_codex: [],
+                  estimated_tokens: 0,
+                },
+                session_usage: prev?.session_usage ?? EMPTY_USAGE,
+              };
+            });
+            if (appendedEv.payload.type === 'turn_narrative') {
+              setIsStreaming(false);
+              setStreamingText('');
+              setStreamingStatus(null);
+              setStreamingTurnIndex(null);
+              if (appendedEv.payload.audio_cue && appendedEv.payload.audio_cue !== 'none') {
+                audioEngine.playCue(appendedEv.payload.audio_cue);
+              }
+            } else if (appendedEv.payload.type === 'rest_taken') {
+              audioEngine.playUiSfx('rest_chime');
+            } else if (appendedEv.payload.type === 'character_leveled_up') {
+              audioEngine.playCue('level_up');
+            }
+          } else if (
+            multiplayerStatusRef.current?.role === 'host' &&
+            snapshotRef.current?.state.campaign_id === updatedState.campaign_id
+          ) {
+            void api
+              .loadCampaign(updatedState.campaign_id)
+              .then((fresh) => {
+                if (alive) setSnapshot(fresh);
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+        case 'campaignRewound': {
+          if (multiplayerStatusRef.current?.role === 'guest') {
+            setIsStreaming(false);
+            setStreamingText('');
+            setStreamingStatus(null);
+            setStreamingTurnIndex(null);
+            setLastEngineNotes([`Host rewound campaign to Turn ${ev.data.restored_turn_index}.`]);
+            void syncGuestSnapshotFromBackend();
+          }
+          break;
+        }
+        case 'sceneArtSynced': {
+          setAiArt(ev.data.art);
+          break;
+        }
+        case 'hostOverrideNotice': {
+          const actorName =
+            resolveActorName(ev.data.skipped_character_id) ?? ev.data.skipped_character_id;
+          setHostOverrideNotice(`Host Override (${actorName}): ${ev.data.reason}`);
+          break;
+        }
+        case 'actionRejected': {
+          setGlobalError(`[${ev.data.code}] ${ev.data.reason}`);
+          break;
+        }
+        case 'error': {
+          setGlobalError(`[${ev.data.code}] ${ev.data.message}`);
+          break;
+        }
+      }
+    };
+
+    api
+      .subscribeMultiplayerEvents(onMpEvent)
+      .then((initialStatus) => {
+        if (!alive) return;
+        setMultiplayerStatus(initialStatus);
+        if (initialStatus.role === 'guest') {
+          void syncGuestSnapshotFromBackend();
+        }
+      })
+      .catch(() => {
+        // non-fatal if multiplayer channel unavailable
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, [syncGuestSnapshotFromBackend]);
 
   async function refreshCampaignList() {
     const list = await api.listCampaigns();
@@ -316,9 +706,48 @@ export function App() {
   }
 
   async function handleSubmitTurn(playerInput: string, toneCue: string | null) {
-    if (!snapshot) return;
+    if (!effectiveSnapshot) return;
     setGlobalError(null);
+
+    const mp = multiplayerStatus;
+    if (mp?.role === 'guest') {
+      try {
+        const updated = await api.submitPartyIntent({
+          intent_text: playerInput,
+          character_id: mp.assigned_character_id,
+          ready: true,
+        });
+        setMultiplayerStatus(updated);
+      } catch (err) {
+        setGlobalError(formatError(err));
+      }
+      return;
+    }
+
+    const hostHasGuests =
+      mp?.role === 'host' && mp.roster.some((p) => !p.is_host && p.connected);
+
+    if (hostHasGuests && mp.turn_input_mode === 'exploration_gather') {
+      try {
+        const updated = await api.submitPartyIntent({
+          intent_text: playerInput,
+          character_id: (mp.assigned_character_id ?? activeCharacterId) || null,
+          ready: true,
+        });
+        setMultiplayerStatus(updated);
+      } catch (err) {
+        setGlobalError(formatError(err));
+      }
+      return;
+    }
+
+    if (hostHasGuests && mp.turn_input_mode === 'combat_strict_initiative') {
+      await handleTriggerPartyTurn(true, toneCue, playerInput);
+      return;
+    }
+
     setIsStreaming(true);
+    isLocalStreamActiveRef.current = true;
     setIsCancelling(false);
     setStreamingText('');
     setStreamingStatus(null);
@@ -328,7 +757,7 @@ export function App() {
     try {
       await api.submitTurn(
         {
-          campaign_id: snapshot.state.campaign_id,
+          campaign_id: effectiveSnapshot.state.campaign_id,
           player_input: playerInput,
           active_character_id: activeCharacterId || null,
           continuity_chronicle_id: selectedContinuityId,
@@ -336,18 +765,23 @@ export function App() {
         },
         handleStreamEvent,
       );
-      const prevLastSeq = snapshot.state.last_active_seq;
-      const fresh = await api.loadCampaign(snapshot.state.campaign_id);
+      const prevLastSeq = effectiveSnapshot.state.last_active_seq;
+      const fresh = await api.loadCampaign(effectiveSnapshot.state.campaign_id);
       setSnapshot(fresh);
       // Sync 3D Dice Tray to any new authoritative rpg-core dice_rolled event from this turn
       const latestTurnDice = [...fresh.events]
         .reverse()
         .find((ev) => ev.seq > prevLastSeq && ev.payload.type === 'dice_rolled');
       if (latestTurnDice && latestTurnDice.payload.type === 'dice_rolled') {
+        const out = latestTurnDice.payload.outcome;
+        lastLocalDiceSigRef.current = {
+          sig: `${latestTurnDice.payload.label}:${out.total}:${out.rolls.join(',')}`,
+          at: Date.now(),
+        };
         setActiveDiceRoll({
           id: diceRollSeqRef.current++,
           label: latestTurnDice.payload.label,
-          outcome: latestTurnDice.payload.outcome,
+          outcome: out,
           source: 'engine',
         });
       }
@@ -358,6 +792,7 @@ export function App() {
         setGlobalError(msg);
       }
     } finally {
+      isLocalStreamActiveRef.current = false;
       setIsStreaming(false);
       setIsCancelling(false);
       setStreamingText('');
@@ -366,10 +801,115 @@ export function App() {
     }
   }
 
-  async function handleRegenerate(toneCue: string | null) {
+  async function handleTogglePartyReady(ready: boolean) {
+    setGlobalError(null);
+    try {
+      const updated = await api.setPartyReady(ready);
+      setMultiplayerStatus(updated);
+    } catch (err) {
+      setGlobalError(formatError(err));
+    }
+  }
+
+  async function handleTriggerPartyTurn(
+    forceUnready: boolean,
+    toneCue: string | null = null,
+    fallbackHostIntent: string | null = null,
+  ) {
     if (!snapshot) return;
     setGlobalError(null);
+    setHostOverrideNotice(null);
     setIsStreaming(true);
+    isLocalStreamActiveRef.current = true;
+    setIsCancelling(false);
+    setStreamingText('');
+    setStreamingStatus(null);
+    setLastEngineNotes([]);
+    setLastRejectedTools([]);
+    setLastParseWarning(null);
+    try {
+      await api.triggerPartyTurn(
+        {
+          force_unready: forceUnready,
+          continuity_chronicle_id: selectedContinuityId,
+          dynamic_tone_cue: toneCue,
+          fallback_host_intent: fallbackHostIntent,
+        },
+        handleStreamEvent,
+      );
+      const fresh = await api.loadCampaign(snapshot.state.campaign_id);
+      setSnapshot(fresh);
+      setMultiplayerStatus(await api.getMultiplayerStatus());
+      await refreshCampaignList();
+    } catch (err) {
+      const msg = formatError(err);
+      if (!msg.includes('[cancelled]')) {
+        setGlobalError(msg);
+      }
+    } finally {
+      isLocalStreamActiveRef.current = false;
+      setIsStreaming(false);
+      setIsCancelling(false);
+      setStreamingText('');
+      setStreamingStatus(null);
+      setStreamingTurnIndex(null);
+    }
+  }
+
+  async function handleHostOverrideCombat(skipTurn: boolean, overrideIntent: string | null) {
+    if (!snapshot) return;
+    setGlobalError(null);
+    const hasStream = !skipTurn && Boolean(overrideIntent?.trim());
+    if (hasStream) {
+      setIsStreaming(true);
+      isLocalStreamActiveRef.current = true;
+      setIsCancelling(false);
+      setStreamingText('');
+      setStreamingStatus('Resolving Host override...');
+    }
+    try {
+      await api.hostOverrideCombatTurn(
+        {
+          skip_turn: skipTurn,
+          override_intent: overrideIntent,
+          reason: skipTurn ? 'Host skipped AFK turn' : 'Host took over combat turn',
+          continuity_chronicle_id: selectedContinuityId,
+          dynamic_tone_cue: null,
+        },
+        handleStreamEvent,
+      );
+      const fresh = await api.loadCampaign(snapshot.state.campaign_id);
+      setSnapshot(fresh);
+      setMultiplayerStatus(await api.getMultiplayerStatus());
+    } catch (err) {
+      const msg = formatError(err);
+      if (!msg.includes('[cancelled]')) {
+        setGlobalError(msg);
+      }
+    } finally {
+      isLocalStreamActiveRef.current = false;
+      setIsStreaming(false);
+      setIsCancelling(false);
+      setStreamingText('');
+      setStreamingStatus(null);
+      setStreamingTurnIndex(null);
+    }
+  }
+
+  async function handleSendPartyChat(text: string, inCharacter: boolean) {
+    setGlobalError(null);
+    try {
+      await api.sendPartyChat({ text, in_character: inCharacter });
+    } catch (err) {
+      setGlobalError(formatError(err));
+    }
+  }
+
+  async function handleRegenerate(toneCue: string | null) {
+    if (!snapshot || isGuestSession) return;
+    setGlobalError(null);
+    setIsStreaming(true);
+    isLocalStreamActiveRef.current = true;
     setIsCancelling(false);
     setStreamingText('');
     setStreamingStatus(null);
@@ -394,6 +934,7 @@ export function App() {
         setGlobalError(msg);
       }
     } finally {
+      isLocalStreamActiveRef.current = false;
       setIsStreaming(false);
       setIsCancelling(false);
       setStreamingText('');
@@ -424,15 +965,28 @@ export function App() {
   }
 
   async function handleShortRest(hitDice: number) {
-    if (!snapshot) return;
+    if (!effectiveSnapshot) return;
     setGlobalError(null);
+    if (isGuestSession) {
+      try {
+        await api.guestRequestRest({
+          character_id: (multiplayerStatus?.assigned_character_id ?? activeCharacterId) || null,
+          kind: { kind: 'short_rest', hit_dice_to_spend: hitDice },
+          hit_dice_to_spend: hitDice,
+        });
+        setLastEngineNotes(['Short Rest request sent to Host.']);
+      } catch (err) {
+        setGlobalError(formatError(err));
+      }
+      return;
+    }
     try {
       const res = await api.takeRest({
-        campaign_id: snapshot.state.campaign_id,
+        campaign_id: effectiveSnapshot.state.campaign_id,
         character_id: activeCharacterId || null,
         kind: { kind: 'short_rest', hit_dice_to_spend: hitDice },
       });
-      const fresh = await api.loadCampaign(snapshot.state.campaign_id);
+      const fresh = await api.loadCampaign(effectiveSnapshot.state.campaign_id);
       setSnapshot(fresh);
       audioEngine.playUiSfx('rest_chime');
       setLastEngineNotes(
@@ -447,15 +1001,28 @@ export function App() {
   }
 
   async function handleLongRest() {
-    if (!snapshot) return;
+    if (!effectiveSnapshot) return;
     setGlobalError(null);
+    if (isGuestSession) {
+      try {
+        await api.guestRequestRest({
+          character_id: (multiplayerStatus?.assigned_character_id ?? activeCharacterId) || null,
+          kind: { kind: 'long_rest' },
+          hit_dice_to_spend: 0,
+        });
+        setLastEngineNotes(['Long Rest request sent to Host.']);
+      } catch (err) {
+        setGlobalError(formatError(err));
+      }
+      return;
+    }
     try {
       const res = await api.takeRest({
-        campaign_id: snapshot.state.campaign_id,
+        campaign_id: effectiveSnapshot.state.campaign_id,
         character_id: null,
         kind: { kind: 'long_rest' },
       });
-      const fresh = await api.loadCampaign(snapshot.state.campaign_id);
+      const fresh = await api.loadCampaign(effectiveSnapshot.state.campaign_id);
       setSnapshot(fresh);
       audioEngine.playUiSfx('rest_chime');
       setLastEngineNotes(
@@ -470,23 +1037,43 @@ export function App() {
   }
 
   async function handleRollDice(expr: string, mode: RollMode, label?: string) {
-    if (!snapshot) return null;
+    if (!effectiveSnapshot) return null;
     setGlobalError(null);
+    if (isGuestSession) {
+      try {
+        await api.guestRequestManualRoll({
+          character_id: (multiplayerStatus?.assigned_character_id ?? activeCharacterId) || null,
+          label: label ?? expr,
+          dice_expr: expr,
+          mode,
+        });
+      } catch (err) {
+        setGlobalError(formatError(err));
+      }
+      return null;
+    }
     try {
+      const rollLabel = label ?? expr;
       const outcome = await api.rollDice({
-        campaign_id: snapshot.state.campaign_id,
+        campaign_id: effectiveSnapshot.state.campaign_id,
         actor_id: activeCharacterId || null,
-        label: label ?? expr,
+        label: rollLabel,
         expr,
         mode,
       });
+      lastLocalDiceSigRef.current = {
+        sig: `${rollLabel}:${outcome.total}:${outcome.rolls.join(',')}`,
+        at: Date.now(),
+      };
+      const actor = effectiveSnapshot.state.party.find((p) => p.id === activeCharacterId);
       setActiveDiceRoll({
         id: diceRollSeqRef.current++,
-        label: label ?? expr,
+        label: rollLabel,
         outcome,
         source: 'manual',
+        actorName: actor?.name,
       });
-      const fresh = await api.loadCampaign(snapshot.state.campaign_id);
+      const fresh = await api.loadCampaign(effectiveSnapshot.state.campaign_id);
       setSnapshot(fresh);
       return outcome;
     } catch (err) {
@@ -521,21 +1108,44 @@ export function App() {
     setSnapshot(await api.loadCampaign(snapshot.state.campaign_id));
   }
 
-  async function handleLevelUpConfirm(spec: LevelUpSpec) {
-    if (!snapshot || !levelUpTarget) {
+  async function handleLevelUpConfirm(spec: LevelUpSpec): Promise<LevelUpReport> {
+    if (!effectiveSnapshot || !levelUpTarget) {
       throw new Error('No character selected for level up.');
     }
+    if (isGuestSession) {
+      await api.guestRequestLevelUp({
+        character_id: levelUpTarget.id,
+        spec,
+      });
+      const cls = getClassInfo(levelUpTarget.class);
+      const conMod = abilityModifier(levelUpTarget.abilities.constitution);
+      const estGain = Math.max(1, Math.floor(cls.hitDie / 2) + 1 + conMod);
+      const newLevel = Math.min(5, levelUpTarget.level + 1);
+      setLastEngineNotes([`Level-up request for ${levelUpTarget.name} sent to Host.`]);
+      return {
+        old_level: levelUpTarget.level,
+        new_level: newLevel,
+        hp_gained: estGain,
+        new_max_hp: levelUpTarget.max_hp + estGain,
+        new_proficiency_bonus: proficiencyBonus(newLevel),
+        subclass_selected: spec.subclass,
+        asi_applied: spec.asi,
+      };
+    }
     const res = await api.levelUpCharacter({
-      campaign_id: snapshot.state.campaign_id,
+      campaign_id: effectiveSnapshot.state.campaign_id,
       character_id: levelUpTarget.id,
       spec,
     });
     audioEngine.playCue('level_up');
-    setSnapshot(await api.loadCampaign(snapshot.state.campaign_id));
+    setSnapshot(await api.loadCampaign(effectiveSnapshot.state.campaign_id));
     return res.report;
   }
 
-  const activeCampaign = snapshot?.state ?? null;
+  const activeCampaign = effectiveSnapshot?.state ?? null;
+  const mpRole = multiplayerStatus?.role ?? 'offline';
+  const connectedPeerCount =
+    multiplayerStatus?.roster.filter((p) => p.connected).length ?? 0;
 
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-obsidian-950 text-parchment-100">
@@ -556,44 +1166,57 @@ export function App() {
             </div>
           </div>
 
-          {/* Campaign Switcher */}
-          {campaigns.length > 0 && !showWizard && (
+          {/* Campaign Switcher (hidden/locked when connected as Guest) */}
+          {isGuestSession && activeCampaign ? (
             <div className="flex items-center gap-1.5 min-w-0">
-              <select
-                value={activeCampaign?.campaign_id ?? ''}
-                onChange={(e) => void loadCampaignById(e.target.value)}
-                className="max-w-[135px] truncate rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-xs font-medium text-parchment-100 focus:border-amber-500 focus:outline-none sm:max-w-[230px] sm:px-2.5"
-              >
-                {campaigns.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.title} (T{c.current_turn})
-                  </option>
-                ))}
-              </select>
-              {activeCampaign && (
-                <span
-                  className={`hidden items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase sm:inline-flex ${
-                    activeCampaign.difficulty === 'ironman'
-                      ? 'border-red-500/50 bg-red-500/15 text-red-300'
-                      : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
-                  }`}
-                >
-                  {activeCampaign.difficulty === 'ironman' && <Lock className="h-2.5 w-2.5" />}
-                  {formatSnakeLabel(activeCampaign.difficulty)}
-                </span>
-              )}
+              <span className="max-w-[160px] truncate rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-semibold text-sky-200 sm:max-w-[230px]">
+                {activeCampaign.title} (Guest)
+              </span>
             </div>
+          ) : (
+            campaigns.length > 0 &&
+            !showWizard && (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <select
+                  value={activeCampaign?.campaign_id ?? ''}
+                  onChange={(e) => void loadCampaignById(e.target.value)}
+                  disabled={mpRole === 'host'}
+                  title={mpRole === 'host' ? 'Close hosted table to switch campaigns' : 'Switch campaign'}
+                  className="max-w-[135px] truncate rounded-lg border border-obsidian-700 bg-obsidian-950 px-2 py-1 text-xs font-medium text-parchment-100 focus:border-amber-500 focus:outline-none disabled:opacity-60 sm:max-w-[230px] sm:px-2.5"
+                >
+                  {campaigns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.title} (T{c.current_turn})
+                    </option>
+                  ))}
+                </select>
+                {activeCampaign && (
+                  <span
+                    className={`hidden items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase sm:inline-flex ${
+                      activeCampaign.difficulty === 'ironman'
+                        ? 'border-red-500/50 bg-red-500/15 text-red-300'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                    }`}
+                  >
+                    {activeCampaign.difficulty === 'ironman' && <Lock className="h-2.5 w-2.5" />}
+                    {formatSnakeLabel(activeCampaign.difficulty)}
+                  </span>
+                )}
+              </div>
+            )
           )}
 
-          <button
-            type="button"
-            onClick={() => setShowWizard(true)}
-            title="New Campaign"
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 sm:px-2.5 sm:py-1"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">New Campaign</span>
-          </button>
+          {!isGuestSession && (
+            <button
+              type="button"
+              onClick={() => setShowWizard(true)}
+              title="New Campaign"
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 sm:px-2.5 sm:py-1"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">New Campaign</span>
+            </button>
+          )}
         </div>
 
         {/* Center Tabs (Desktop & Tablet; narrow phones use bottom navigation bar) */}
@@ -623,8 +1246,50 @@ export function App() {
           </nav>
         )}
 
-        {/* Right Utility: Audio Mixer + Token Meter + Drawer + Settings */}
+        {/* Right Utility: Multiplayer + Chat + Audio Mixer + Token Meter + Drawer + Settings */}
         <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={() => setShowMultiplayerModal(true)}
+            title="Zero-Relay P2P Multiplayer Lobby & NAT Diagnostics"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+              mpRole === 'host'
+                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                : mpRole === 'guest'
+                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
+                  : 'border-obsidian-700 bg-obsidian-850 text-parchment-200 hover:border-amber-500/40 hover:text-amber-200'
+            }`}
+          >
+            {mpRole === 'host' ? (
+              <Crown className="h-3.5 w-3.5 text-amber-300" />
+            ) : (
+              <Users className="h-3.5 w-3.5" />
+            )}
+            <span className="hidden sm:inline">
+              {mpRole === 'host'
+                ? `Host (${connectedPeerCount}/${multiplayerStatus?.max_party_size ?? 4})`
+                : mpRole === 'guest'
+                  ? `Guest (${connectedPeerCount})`
+                  : 'Multiplayer'}
+            </span>
+          </button>
+
+          {mpRole !== 'offline' && (
+            <button
+              type="button"
+              onClick={() => setShowPartyChat((v) => !v)}
+              title="Party Chat"
+              className="relative inline-flex items-center justify-center rounded-lg border border-obsidian-700 bg-obsidian-850 p-1.5 text-parchment-200 transition hover:border-amber-500/40 hover:text-amber-200"
+            >
+              <MessageSquare className="h-4 w-4" />
+              {partyChatUnread > 0 && (
+                <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-obsidian-950">
+                  {partyChatUnread > 9 ? '9+' : partyChatUnread}
+                </span>
+              )}
+            </button>
+          )}
+
           <AudioControl
             audioSettings={settingsView?.settings.audio ?? DEFAULT_AUDIO_SETTINGS}
             currentScene={activeCampaign?.current_scene ?? null}
@@ -633,8 +1298,8 @@ export function App() {
 
           <div className="hidden md:block">
             <TokenBudgetMeter
-              usage={snapshot?.session_usage ?? EMPTY_USAGE}
-              memory={snapshot?.tiered_memory ?? null}
+              usage={effectiveSnapshot?.session_usage ?? EMPTY_USAGE}
+              memory={effectiveSnapshot?.tiered_memory ?? null}
             />
           </div>
 
@@ -688,17 +1353,17 @@ export function App() {
           <div className="flex h-full items-center justify-center text-sm text-parchment-400">
             Loading Forge &amp; Fable...
           </div>
-        ) : showWizard || !snapshot ? (
+        ) : (!isGuestSession && showWizard) || !effectiveSnapshot ? (
           <CampaignWizard
             graphicsModular={settingsView?.settings.graphics_modular ?? true}
             onCreated={handleCampaignCreated}
             onCancel={campaigns.length > 0 ? () => setShowWizard(false) : undefined}
           />
-        ) : mainTab === 'play' ? (
+        ) : mainTab === 'play' || isGuestSession ? (
           <div className="flex h-full overflow-hidden">
             <div className="flex-1 min-w-0">
               <PlayView
-                snapshot={snapshot}
+                snapshot={effectiveSnapshot}
                 chronicles={chronicles}
                 activeCharacterId={activeCharacterId}
                 selectedContinuityId={selectedContinuityId}
@@ -714,9 +1379,9 @@ export function App() {
                 aiArtLoading={aiArtLoading}
                 aiArtError={aiArtError}
                 onGenerateAiArt={(forceRegen) => {
-                  if (snapshot.state.current_scene) {
+                  if (effectiveSnapshot.state.current_scene) {
                     void requestSceneArt(
-                      snapshot.state.current_scene,
+                      effectiveSnapshot.state.current_scene,
                       lastImagePrompt,
                       Boolean(forceRegen),
                     );
@@ -743,15 +1408,24 @@ export function App() {
                 onRollDice={handleRollDice}
                 onAdvanceCombatTurn={handleAdvanceCombatTurn}
                 onEndCombat={handleEndCombat}
+                multiplayerStatus={multiplayerStatus}
+                chatUnreadCount={partyChatUnread}
+                hostOverrideNotice={hostOverrideNotice}
+                onTogglePartyReady={handleTogglePartyReady}
+                onTriggerPartyTurn={(force) => handleTriggerPartyTurn(force)}
+                onHostOverrideCombat={handleHostOverrideCombat}
+                onOpenMultiplayerLobby={() => setShowMultiplayerModal(true)}
+                onOpenPartyChat={() => setShowPartyChat(true)}
               />
             </div>
 
             {/* Desktop Docked Character / Inventory / Codex Drawer */}
             <div className="hidden w-80 shrink-0 lg:block xl:w-96">
               <CharacterDrawer
-                campaign={snapshot.state}
-                codex={snapshot.codex}
+                campaign={effectiveSnapshot.state}
+                codex={effectiveSnapshot.codex}
                 activeCharacterId={activeCharacterId}
+                isGuest={isGuestSession}
                 onSelectCharacter={setActiveCharacterId}
                 onOpenLevelUp={(char) => setLevelUpTarget(char)}
                 onUpsertCodex={handleUpsertCodex}
@@ -763,9 +1437,10 @@ export function App() {
               <div className="fixed inset-0 z-40 flex justify-end bg-black/65 lg:hidden">
                 <div className="h-full w-full max-w-sm">
                   <CharacterDrawer
-                    campaign={snapshot.state}
-                    codex={snapshot.codex}
+                    campaign={effectiveSnapshot.state}
+                    codex={effectiveSnapshot.codex}
                     activeCharacterId={activeCharacterId}
+                    isGuest={isGuestSession}
                     onSelectCharacter={setActiveCharacterId}
                     onOpenLevelUp={(char) => {
                       setDrawerOpenMobile(false);
@@ -833,11 +1508,26 @@ export function App() {
           </button>
           <button
             type="button"
+            onClick={() => setShowMultiplayerModal(true)}
+            className={`relative touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-medium transition ${
+              mpRole !== 'offline'
+                ? 'text-amber-300'
+                : 'text-parchment-400 hover:text-amber-300'
+            }`}
+          >
+            <Users className="h-4 w-4" />
+            Party
+            {partyChatUnread > 0 && (
+              <span className="absolute right-1.5 top-1 h-2 w-2 rounded-full bg-amber-400" />
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setSettingsInitialTab('mobile_models');
               setShowSettings(true);
             }}
-            className="touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-3 py-1 text-[10px] font-medium text-parchment-400 hover:text-amber-300"
+            className="touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-medium text-parchment-400 hover:text-amber-300"
           >
             <Smartphone className="h-4 w-4" />
             Models
@@ -845,7 +1535,29 @@ export function App() {
         </nav>
       )}
 
-      {/* Modals */}
+      {/* Modals & Drawers */}
+      {showPartyChat && multiplayerStatus && multiplayerStatus.role !== 'offline' && (
+        <PartyChatDrawer
+          messages={multiplayerStatus.party_chat}
+          roster={multiplayerStatus.roster}
+          localPeerId={multiplayerStatus.local_peer_id}
+          onSendMessage={handleSendPartyChat}
+          onClose={() => setShowPartyChat(false)}
+        />
+      )}
+
+      {showMultiplayerModal && multiplayerStatus && (
+        <MultiplayerModal
+          status={multiplayerStatus}
+          activeCampaign={snapshot?.state ?? null}
+          mpSettings={settingsView?.settings.multiplayer ?? DEFAULT_MP_SETTINGS}
+          canReconnect={canReconnectGuest}
+          onStatusUpdated={(next) => setMultiplayerStatus(next)}
+          onGuestJoined={syncGuestSnapshotFromBackend}
+          onClose={() => setShowMultiplayerModal(false)}
+        />
+      )}
+
       {levelUpTarget && (
         <LevelUpModal
           character={levelUpTarget}

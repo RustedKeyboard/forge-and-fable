@@ -3,6 +3,7 @@ package com.forgeandfable.app
 import android.app.Activity
 import android.app.ActivityManager
 import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.StatFs
 import android.security.keystore.KeyGenParameterSpec
@@ -42,6 +43,11 @@ class DownloadGuardArgs {
     var totalBytes: Long? = null
 }
 
+@InvokeArg
+class MulticastLockArgs {
+    var enabled: Boolean = false
+}
+
 /**
  * Tauri v2 Android native plugin for Forge & Fable (Milestone 5).
  *
@@ -49,11 +55,13 @@ class DownloadGuardArgs {
  *  1. SecretStore -> AndroidKeyStore (AES-256-GCM hardware-backed key wrapping SharedPreferences)
  *  2. Hardware Profiler -> ActivityManager RAM, Build.SOC_MODEL, StatFs free disk space
  *  3. Model Downloader -> Screen keep-awake guard during active chunked Range transfers
+ *  4. LAN P2P Discovery -> WifiManager.MulticastLock for mDNS (_forgefable._udp.local.)
  */
 @TauriPlugin
 class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) {
     private val keyAlias = "forge_and_fable_secret_master_key_v1"
     private val prefsName = "forge_and_fable_encrypted_secrets"
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -162,5 +170,30 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
             }
         }
         invoke.resolve(JSObject().put("ok", true))
+    }
+
+    @Command
+    fun setMulticastLock(invoke: Invoke) {
+        val args = invoke.parseArgs(MulticastLockArgs::class.java)
+        try {
+            if (args.enabled) {
+                if (multicastLock == null) {
+                    val wifi = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    multicastLock = wifi?.createMulticastLock("forge_fable_mdns")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (multicastLock?.isHeld == false) {
+                    multicastLock?.acquire()
+                }
+            } else {
+                if (multicastLock?.isHeld == true) {
+                    multicastLock?.release()
+                }
+            }
+            invoke.resolve(JSObject().put("ok", true).put("held", multicastLock?.isHeld == true))
+        } catch (e: Exception) {
+            invoke.reject("failed to toggle Wi-Fi multicast lock: ${e.message}")
+        }
     }
 }

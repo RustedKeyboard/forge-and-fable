@@ -21,6 +21,10 @@ private class DownloadGuardArgs: Decodable {
   let totalBytes: UInt64?
 }
 
+private class MulticastLockArgs: Decodable {
+  let enabled: Bool
+}
+
 /// Tauri v2 iOS native plugin for Forge & Fable (Milestone 5).
 ///
 /// Bridges:
@@ -127,6 +131,13 @@ class ForgeFableMobilePlugin: Plugin {
       UIApplication.shared.isIdleTimerDisabled = args.active
     }
     invoke.resolve(["ok": true])
+  }
+
+  /// No-op on iOS: LAN mDNS permissions are declared via `NSLocalNetworkUsageDescription`
+  /// and `NSBonjourServices` (`_forgefable._udp`) in `Info.plist`.
+  @objc public func setMulticastLock(_ invoke: Invoke) throws {
+    _ = try invoke.parseArgs(MulticastLockArgs.self)
+    invoke.resolve(["ok": true, "held": false])
   }
 }
 

@@ -180,6 +180,74 @@ impl AudioSettings {
     }
 }
 
+/// Persisted zero-relay P2P multiplayer preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiplayerSettings {
+    pub display_name: String,
+    pub max_party_size: u8,
+    pub enable_lan_mdns: bool,
+    pub enable_upnp_nat_pmp: bool,
+    pub enable_nostr_signaling: bool,
+    pub nostr_relays: Vec<String>,
+    pub stun_servers: Vec<String>,
+    pub auto_sync_scene_art: bool,
+}
+
+impl Default for MultiplayerSettings {
+    fn default() -> Self {
+        Self {
+            display_name: "Adventurer".to_string(),
+            max_party_size: 4,
+            enable_lan_mdns: true,
+            enable_upnp_nat_pmp: true,
+            enable_nostr_signaling: true,
+            nostr_relays: rpg_net::DEFAULT_NOSTR_RELAYS
+                .iter()
+                .map(|r| (*r).to_string())
+                .collect(),
+            stun_servers: rpg_net::DEFAULT_STUN_SERVERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            auto_sync_scene_art: true,
+        }
+    }
+}
+
+impl MultiplayerSettings {
+    pub fn validate(&self) -> Result<(), AppError> {
+        let name = self.display_name.trim();
+        if name.is_empty() || name.chars().count() > 48 {
+            return Err(AppError::Config(
+                "multiplayer display_name must be 1..=48 characters".into(),
+            ));
+        }
+        if !(2..=6).contains(&self.max_party_size) {
+            return Err(AppError::Config(
+                "multiplayer max_party_size must be between 2 and 6".into(),
+            ));
+        }
+        for relay in &self.nostr_relays {
+            let trimmed = relay.trim();
+            if !trimmed.starts_with("wss://") && !trimmed.starts_with("ws://") {
+                return Err(AppError::Config(format!(
+                    "multiplayer nostr relay '{trimmed}' must start with wss:// or ws://"
+                )));
+            }
+        }
+        for stun in &self.stun_servers {
+            let trimmed = stun.trim();
+            if trimmed.is_empty() || !trimmed.contains(':') {
+                return Err(AppError::Config(format!(
+                    "multiplayer STUN server '{trimmed}' must be in host:port format"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Non-secret user settings persisted to `<app_data_dir>/settings.json`.
 /// API keys are NEVER stored in this struct or serialized to JSON; they live strictly
 /// in `SecretStore` indexed by `profile_id`.
@@ -202,6 +270,8 @@ pub struct AppSettings {
     pub image_art: ImageArtSettings,
     #[serde(default)]
     pub audio: AudioSettings,
+    #[serde(default)]
+    pub multiplayer: MultiplayerSettings,
 }
 
 impl Default for AppSettings {
@@ -222,6 +292,7 @@ impl Default for AppSettings {
             local_model_path: None,
             image_art: ImageArtSettings::default(),
             audio: AudioSettings::default(),
+            multiplayer: MultiplayerSettings::default(),
         }
     }
 }
@@ -248,6 +319,7 @@ impl AppSettings {
         std::fs::write(path, json)?;
         self.image_art.validate()?;
         self.audio.validate()?;
+        self.multiplayer.validate()?;
         Ok(())
     }
 
@@ -284,6 +356,7 @@ impl AppSettings {
         }
         self.image_art.validate()?;
         self.audio.validate()?;
+        self.multiplayer.validate()?;
         Ok(())
     }
 

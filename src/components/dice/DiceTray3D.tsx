@@ -8,7 +8,8 @@ export interface ActiveDiceRoll {
   id: number;
   label: string;
   outcome: RollOutcome;
-  source: 'manual' | 'engine';
+  source: 'manual' | 'engine' | 'party';
+  actorName?: string;
 }
 
 interface DiceTray3DProps {
@@ -94,11 +95,12 @@ export function DiceTray3D({
           <Dices className="h-4 w-4 text-amber-400" />
           <span className="font-serif font-semibold text-parchment-100">3D Dice Tray</span>
           <span className="rounded bg-obsidian-800 px-1.5 py-0.5 font-mono text-[10px] text-parchment-300">
-            rpg-core RNG
+            {activeRoll?.source === 'party' ? 'Party Synced RNG' : 'rpg-core RNG'}
           </span>
           {activeRoll && (
-            <span className="text-[11px] text-amber-300 truncate max-w-[180px]">
-              · {activeRoll.label}
+            <span className="text-[11px] text-amber-300 truncate max-w-[220px]">
+              · {activeRoll.actorName ? `${activeRoll.actorName}: ` : ''}
+              {activeRoll.label}
             </span>
           )}
         </div>

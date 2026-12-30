@@ -48,4 +48,28 @@ pub enum NetError {
 
     #[error("channel closed: {0}")]
     ChannelClosed(String),
+
+    #[error("invalid room code: {0}")]
+    InvalidRoomCode(String),
+
+    #[error("signaling encryption/decryption error: {0}")]
+    Crypto(String),
+
+    #[error("signaling error: {0}")]
+    Signaling(String),
+
+    #[error("Nostr relay error: {0}")]
+    Nostr(String),
+
+    #[error("LAN mDNS error: {0}")]
+    Mdns(String),
+
+    #[error("wire protocol error: {0}")]
+    Protocol(String),
+
+    #[error("wire frame size {actual} exceeds limit {limit}")]
+    FrameTooLarge { actual: usize, limit: usize },
+
+    #[error("serialization error: {0}")]
+    Serialization(String),
 }

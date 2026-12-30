@@ -11,6 +11,7 @@ import {
   Smartphone,
   Trash2,
   Upload,
+  Users,
   Volume2,
   X,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import type {
   CampaignState,
   ImageProviderKind,
   LlmProviderKind,
+  NatDiagnosticReport,
   PublicSettingsView,
   SceneArtCacheStats,
 } from '../../types/ipc';
@@ -27,8 +29,21 @@ import { api } from '../../lib/tauri';
 import { audioEngine } from '../../lib/audioEngine';
 import { MobileModelsPanel } from './MobileModelsPanel';
 import { LocalImageModelsPanel } from './LocalImageModelsPanel';
+import { NatDiagnosticsBadge } from '../multiplayer/NatDiagnosticsBadge';
 
-export type SettingsTab = 'providers' | 'audio_art' | 'mobile_models' | 'backup';
+export type SettingsTab = 'providers' | 'audio_art' | 'mobile_models' | 'multiplayer' | 'backup';
+
+const DEFAULT_NOSTR_RELAYS = [
+  'wss://relay.damus.io',
+  'wss://nos.lol',
+  'wss://relay.primal.net',
+];
+
+const DEFAULT_STUN_SERVERS = [
+  'stun.l.google.com:19302',
+  'stun.cloudflare.com:3478',
+  'stun1.l.google.com:19302',
+];
 
 interface SettingsModalProps {
   activeCampaign: CampaignState | null;
@@ -94,6 +109,12 @@ export function SettingsModal({
   const [artCacheStats, setArtCacheStats] = useState<SceneArtCacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
 
+  // Multiplayer settings + NAT test state
+  const [nostrRelaysText, setNostrRelaysText] = useState('');
+  const [stunServersText, setStunServersText] = useState('');
+  const [natReport, setNatReport] = useState<NatDiagnosticReport | null>(null);
+  const [natTesting, setNatTesting] = useState(false);
+
   // Export / Import
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [importJson, setImportJson] = useState('');
@@ -108,11 +129,18 @@ export function SettingsModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    Promise.all([api.getAppSettings(), api.getSceneArtCacheStats().catch(() => null)])
-      .then(([res, stats]) => {
+    Promise.all([
+      api.getAppSettings(),
+      api.getSceneArtCacheStats().catch(() => null),
+      api.getMultiplayerStatus().catch(() => null),
+    ])
+      .then(([res, stats, mpStatus]) => {
         setView(res);
         setDraft(res.settings);
         setArtCacheStats(stats);
+        setNostrRelaysText(res.settings.multiplayer.nostr_relays.join('\n'));
+        setStunServersText(res.settings.multiplayer.stun_servers.join('\n'));
+        setNatReport(mpStatus?.nat_report ?? null);
         setInputPrice(
           res.settings.pricing ? String(res.settings.pricing.input_usd_per_million) : '',
         );
@@ -148,9 +176,27 @@ export function SettingsModal({
         !Number.isNaN(parsedIn) && !Number.isNaN(parsedOut) && (parsedIn > 0 || parsedOut > 0)
           ? { input_usd_per_million: parsedIn, output_usd_per_million: parsedOut }
           : null;
-      const updated = await api.updateAppSettings({ ...draft, pricing });
+      const nostrRelays = nostrRelaysText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const stunServers = stunServersText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const updated = await api.updateAppSettings({
+        ...draft,
+        pricing,
+        multiplayer: {
+          ...draft.multiplayer,
+          nostr_relays: nostrRelays,
+          stun_servers: stunServers,
+        },
+      });
       setView(updated);
       setDraft(updated.settings);
+      setNostrRelaysText(updated.settings.multiplayer.nostr_relays.join('\n'));
+      setStunServersText(updated.settings.multiplayer.stun_servers.join('\n'));
       onSettingsUpdated(updated);
       setStatus('Settings saved securely.');
     } catch (err) {
@@ -395,6 +441,7 @@ export function SettingsModal({
               { id: 'providers', label: 'Providers & Keys', icon: KeyRound },
               { id: 'audio_art', label: 'Audio & Art', icon: Volume2 },
               { id: 'mobile_models', label: 'On-Device Models', icon: Smartphone },
+              { id: 'multiplayer', label: 'Multiplayer P2P', icon: Users },
               { id: 'backup', label: 'Export & Backup', icon: Database },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
@@ -440,7 +487,11 @@ export function SettingsModal({
             />
           )}
 
-          {draft && view && (activeTab === 'providers' || activeTab === 'audio_art') && (
+          {draft &&
+            view &&
+            (activeTab === 'providers' ||
+              activeTab === 'audio_art' ||
+              activeTab === 'multiplayer') && (
             <>
               {activeTab === 'providers' && (
                 <div className="space-y-2">
@@ -964,6 +1015,186 @@ export function SettingsModal({
                   </div>
                 </div>
                   </>
+                )}
+
+                {activeTab === 'multiplayer' && (
+                  <div className="space-y-4">
+                    <NatDiagnosticsBadge
+                      report={natReport}
+                      testing={natTesting}
+                      onRunDiagnostics={async () => {
+                        setNatTesting(true);
+                        setError(null);
+                        try {
+                          const r = await api.runNatDiagnostics();
+                          setNatReport(r);
+                          setStatus('NAT diagnostics updated.');
+                        } catch (err) {
+                          setError(formatError(err));
+                        } finally {
+                          setNatTesting(false);
+                        }
+                      }}
+                    />
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="text-parchment-400">Default Display Name</label>
+                        <input
+                          type="text"
+                          maxLength={48}
+                          value={draft.multiplayer.display_name}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                display_name: e.target.value,
+                              },
+                            })
+                          }
+                          className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-parchment-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-parchment-400">Default Max Party Size (2–6)</label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={6}
+                          value={draft.multiplayer.max_party_size}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                max_party_size: Math.min(6, Math.max(2, Number(e.target.value) || 4)),
+                              },
+                            })
+                          }
+                          className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 font-mono text-parchment-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/70 p-3.5 space-y-2.5">
+                      <div className="font-semibold text-parchment-100">
+                        Zero-Relay Transport &amp; Signaling Options
+                      </div>
+                      <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.multiplayer.enable_lan_mdns}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                enable_lan_mdns: e.target.checked,
+                              },
+                            })
+                          }
+                          className="accent-amber-500"
+                        />
+                        Enable LAN mDNS Discovery (`_forgefable._udp.local.`)
+                      </label>
+                      <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.multiplayer.enable_upnp_nat_pmp}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                enable_upnp_nat_pmp: e.target.checked,
+                              },
+                            })
+                          }
+                          className="accent-amber-500"
+                        />
+                        Enable Automatic Router Port Mapping (UPnP IGD / NAT-PMP)
+                      </label>
+                      <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.multiplayer.enable_nostr_signaling}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                enable_nostr_signaling: e.target.checked,
+                              },
+                            })
+                          }
+                          className="accent-amber-500"
+                        />
+                        Enable Ephemeral Nostr Room Code Signaling (closed after QUIC handshake)
+                      </label>
+                      <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.multiplayer.auto_sync_scene_art}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                auto_sync_scene_art: e.target.checked,
+                              },
+                            })
+                          }
+                          className="accent-amber-500"
+                        />
+                        Auto-sync Host-generated AI Scene Art to connected Guests
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-parchment-400">
+                            Nostr Signaling Relays (`wss://`, one per line)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setNostrRelaysText(DEFAULT_NOSTR_RELAYS.join('\n'))}
+                            className="text-[10px] text-amber-300 hover:underline"
+                          >
+                            Reset defaults
+                          </button>
+                        </div>
+                        <textarea
+                          rows={4}
+                          value={nostrRelaysText}
+                          onChange={(e) => setNostrRelaysText(e.target.value)}
+                          className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 p-2 font-mono text-[11px] text-parchment-100"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label className="text-parchment-400">
+                            Stateless STUN Servers (`host:port`, one per line)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setStunServersText(DEFAULT_STUN_SERVERS.join('\n'))}
+                            className="text-[10px] text-amber-300 hover:underline"
+                          >
+                            Reset defaults
+                          </button>
+                        </div>
+                        <textarea
+                          rows={4}
+                          value={stunServersText}
+                          onChange={(e) => setStunServersText(e.target.value)}
+                          className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 p-2 font-mono text-[11px] text-parchment-100"
+                        />
+                      </div>
+                    </div>
+                  </div>
                 )}
 
                 <button

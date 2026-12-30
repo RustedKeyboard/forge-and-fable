@@ -1,5 +1,6 @@
 use rpg_core::CoreError;
 use rpg_llm::LlmError;
+use rpg_net::NetError;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 
@@ -68,6 +69,21 @@ pub enum AppError {
     #[error("mobile bridge error: {0}")]
     MobileBridge(String),
 
+    #[error(transparent)]
+    Net(#[from] NetError),
+
+    #[error("multiplayer error: {0}")]
+    Multiplayer(String),
+
+    #[error("action requires an active multiplayer session")]
+    NotInMultiplayerSession,
+
+    #[error("action is restricted to the session Host: {0}")]
+    HostOnly(String),
+
+    #[error("it is not your character's turn: {0}")]
+    TurnNotYours(String),
+
     #[error("operation cancelled")]
     Cancelled,
 }
@@ -120,6 +136,20 @@ impl AppError {
             Self::ChecksumMismatch { .. } => "checksum_mismatch",
             Self::DownloadFailed(_) => "download_failed",
             Self::MobileBridge(_) => "mobile_bridge_error",
+            Self::Net(err) => match err {
+                NetError::HolePunchFailed { .. } => "nat_traversal_failed",
+                NetError::Signaling(_) | NetError::Nostr(_) | NetError::InvalidRoomCode(_) => {
+                    "multiplayer_signaling_error"
+                }
+                NetError::Mdns(_) => "lan_discovery_error",
+                NetError::Timeout(_) => "multiplayer_timeout",
+                NetError::Tls(_) | NetError::PeerUnauthorized { .. } => "multiplayer_auth_error",
+                _ => "multiplayer_net_error",
+            },
+            Self::Multiplayer(_) => "multiplayer_error",
+            Self::NotInMultiplayerSession => "not_in_multiplayer_session",
+            Self::HostOnly(_) => "host_only",
+            Self::TurnNotYours(_) => "turn_not_yours",
             Self::Cancelled => "cancelled",
         }
     }

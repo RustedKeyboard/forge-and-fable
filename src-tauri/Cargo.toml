@@ -29,6 +29,7 @@ png = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rpg-core = { path = "../crates/rpg-core" }
 rpg-llm = { path = "../crates/rpg-llm" }
+rpg-net = { path = "../crates/rpg-net" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

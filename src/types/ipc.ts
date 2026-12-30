@@ -487,6 +487,7 @@ export type GameEventPayload =
     }
   | { type: 'world_flag_set'; key: string; value: unknown }
   | { type: 'quest_updated'; quest: string; completed: boolean }
+  | { type: 'party_member_joined'; character: CharacterSheet }
   | {
       type: 'turn_rewound';
       reverted_turn_index: number;
@@ -606,6 +607,17 @@ export interface AudioSettings {
   dice_3d_enabled: boolean;
 }
 
+export interface MultiplayerSettings {
+  display_name: string;
+  max_party_size: number;
+  enable_lan_mdns: boolean;
+  enable_upnp_nat_pmp: boolean;
+  enable_nostr_signaling: boolean;
+  nostr_relays: string[];
+  stun_servers: string[];
+  auto_sync_scene_art: boolean;
+}
+
 export interface AppSettings {
   provider_kind: LlmProviderKind;
   profile_id: string;
@@ -622,6 +634,7 @@ export interface AppSettings {
   local_model_path: string | null;
   image_art: ImageArtSettings;
   audio: AudioSettings;
+  multiplayer: MultiplayerSettings;
 }
 
 export interface PublicSettingsView {
@@ -1225,4 +1238,266 @@ export interface LocalImageModelsReport {
   catalog_notes: string;
   ram_guidance: string;
   models: LocalImageModelEntry[];
+}
+
+// ============================================================================
+// Milestone 6C/6D: Zero-Relay P2P Multiplayer DTOs & Live Events
+// ============================================================================
+
+export type MultiplayerRole = 'offline' | 'host' | 'guest';
+
+export type NatType =
+  | { kind: 'open_or_port_mapped' }
+  | { kind: 'endpoint_independent_cone' }
+  | { kind: 'symmetric_sequential'; delta: number }
+  | { kind: 'symmetric_random' }
+  | { kind: 'udp_blocked_or_offline' };
+
+export type CandidateKind =
+  | 'lan_v4'
+  | 'global_v6'
+  | 'port_mapped'
+  | 'public_v4'
+  | 'stun_reflexive';
+
+export interface NetworkCandidate {
+  addr: string;
+  kind: CandidateKind;
+}
+
+export type PortMappingKind = 'upnp_igd' | 'nat_pmp';
+
+export interface NatDiagnosticReport {
+  nat_type: NatType;
+  local_port: number;
+  has_global_ipv6: boolean;
+  port_mapping: PortMappingKind | null;
+  external_addr: string | null;
+  stun_observations: string[];
+  candidates: NetworkCandidate[];
+}
+
+export interface PunchSuccess {
+  remote_addr: string;
+  path_kind: CandidateKind;
+  elapsed_ms: number;
+  probes_sent: number;
+}
+
+export interface LanDiscoveredHost {
+  instance_name: string;
+  host_peer_id: string;
+  host_public_key: number[];
+  campaign_title: string;
+  host_display_name: string;
+  difficulty: Difficulty;
+  party_count: number;
+  max_party_size: number;
+  port: number;
+  addrs: string[];
+  room_code_required: boolean;
+  ttl_secs: number;
+  last_seen_epoch_s: number;
+}
+
+export interface PeerPresence {
+  peer_id: string;
+  display_name: string;
+  character_id: string | null;
+  character_name: string | null;
+  is_host: boolean;
+  connected: boolean;
+  ready: boolean;
+  ping_ms: number | null;
+}
+
+export interface PendingPartyIntent {
+  peer_id: string;
+  character_id: string;
+  character_name: string;
+  intent_text: string;
+  ready: boolean;
+  submitted_at_epoch_s: number;
+}
+
+export type TurnInputMode = 'exploration_gather' | 'combat_strict_initiative';
+
+export type SyncKind = 'delta' | 'full_snapshot';
+
+export interface PartyChatMessage {
+  message_id: string;
+  sender_peer_id: string;
+  sender_name: string;
+  character_name: string | null;
+  text: string;
+  in_character: boolean;
+  timestamp_epoch_s: number;
+}
+
+export interface GuestCampaignSnapshot {
+  state: CampaignState;
+  active_events: GameEvent[];
+  last_synced_seq: number;
+}
+
+export interface MultiplayerStatusSnapshot {
+  role: MultiplayerRole;
+  local_peer_id: string;
+  local_public_key_hex: string;
+  display_name: string;
+  campaign_id: string | null;
+  campaign_title: string | null;
+  room_code: string | null;
+  offline_offer_token: string | null;
+  host_peer_id: string | null;
+  host_listen_addr: string | null;
+  assigned_character_id: string | null;
+  turn_input_mode: TurnInputMode;
+  active_combatant_id: string | null;
+  current_turn_index: number;
+  last_synced_seq: number;
+  max_party_size: number;
+  roster: PeerPresence[];
+  pending_intents: PendingPartyIntent[];
+  party_chat: PartyChatMessage[];
+  nat_report: NatDiagnosticReport | null;
+  connected_nostr_relays: string[];
+  lan_advertising: boolean;
+}
+
+export type MultiplayerEvent =
+  | { event: 'sessionStarted'; data: { status: MultiplayerStatusSnapshot } }
+  | { event: 'sessionClosed'; data: { reason: string } }
+  | { event: 'natUpdated'; data: { report: NatDiagnosticReport } }
+  | { event: 'rosterUpdated'; data: { roster: PeerPresence[] } }
+  | {
+      event: 'intentQueueUpdated';
+      data: {
+        turn_index: number;
+        mode: TurnInputMode;
+        intents: PendingPartyIntent[];
+        active_combatant_id: string | null;
+      };
+    }
+  | { event: 'partyChatReceived'; data: { message: PartyChatMessage } }
+  | { event: 'turnStream'; data: TurnStreamEvent }
+  | {
+      event: 'diceRolled';
+      data: {
+        turn_index: number;
+        actor_id: string;
+        label: string;
+        outcome: RollOutcome;
+      };
+    }
+  | {
+      event: 'campaignStateSynced';
+      data: { state: CampaignState; last_seq: number; sync_kind: SyncKind };
+    }
+  | { event: 'eventAppended'; data: { event: GameEvent; state: CampaignState } }
+  | {
+      event: 'campaignRewound';
+      data: { restored_to_seq: number; restored_turn_index: number; state: CampaignState };
+    }
+  | { event: 'sceneArtSynced'; data: { art: SceneArtResponse } }
+  | {
+      event: 'hostOverrideNotice';
+      data: { skipped_character_id: string; reason: string };
+    }
+  | { event: 'actionRejected'; data: { code: string; reason: string } }
+  | { event: 'error'; data: { code: string; message: string } };
+
+export interface HostCampaignRequest {
+  campaign_id: string;
+  display_name?: string | null;
+  host_character_id?: string | null;
+  max_party_size?: number | null;
+  enable_nostr?: boolean | null;
+  enable_lan_mdns?: boolean | null;
+  enable_nat_discovery?: boolean | null;
+}
+
+export interface JoinRoomCodeRequest {
+  room_code: string;
+  display_name?: string | null;
+  character?: CharacterSheet | null;
+  existing_character_id?: string | null;
+}
+
+export interface OfflineJoinInitRequest {
+  offer_token: string;
+  display_name?: string | null;
+  enable_nat_discovery?: boolean | null;
+}
+
+export interface OfflineJoinPendingResponse {
+  answer_token: string;
+  campaign_title: string;
+  host_display_name: string;
+  host_peer_id: string;
+  nat_report: NatDiagnosticReport;
+}
+
+export interface CompleteOfflineJoinRequest {
+  character?: CharacterSheet | null;
+  existing_character_id?: string | null;
+}
+
+export interface DirectJoinRequest {
+  host_addr: string;
+  host_public_key_hex: string;
+  display_name?: string | null;
+  character?: CharacterSheet | null;
+  existing_character_id?: string | null;
+  reconnect_last_seq?: number | null;
+}
+
+export interface SubmitPartyIntentRequest {
+  intent_text: string;
+  character_id?: string | null;
+  ready?: boolean | null;
+}
+
+export interface TriggerPartyTurnRequest {
+  force_unready?: boolean;
+  continuity_chronicle_id?: string | null;
+  dynamic_tone_cue?: string | null;
+  fallback_host_intent?: string | null;
+}
+
+export interface HostOverrideCombatRequest {
+  skip_turn?: boolean;
+  override_intent?: string | null;
+  reason?: string | null;
+  continuity_chronicle_id?: string | null;
+  dynamic_tone_cue?: string | null;
+}
+
+export interface HostOverrideCombatResponse {
+  skipped_character_id: string;
+  campaign_state: CampaignState;
+  committed_turn: CommittedTurnResponse | null;
+}
+
+export interface SendPartyChatRequest {
+  text: string;
+  in_character?: boolean;
+}
+
+export interface GuestManualRollRequest {
+  character_id?: string | null;
+  label: string;
+  dice_expr: string;
+  mode?: RollMode | null;
+}
+
+export interface GuestRestRequest {
+  character_id?: string | null;
+  kind: RestKind;
+  hit_dice_to_spend?: number;
+}
+
+export interface GuestLevelUpRequest {
+  character_id?: string | null;
+  spec: LevelUpSpec;
 }

@@ -42,3 +42,26 @@ and **screen keep-awake guards** during resumable GGUF model downloads.
    ```
    Then download **SD-Turbo (Q4_0 or Q8_0 GGUF)** and optional **TAESD Fast Tiny VAE** directly in
    **Settings → Audio & Art → On-Device SD (Offline)** or **Settings → On-Device Models**.
+
+## Milestone 6: Zero-Relay P2P Multiplayer & LAN Discovery
+Direct P2P multiplayer (`crates/rpg-net`) uses UDP hole-punching + QUIC and LAN mDNS (`_forgefable._udp.local.`) with zero Forge & Fable relay servers.
+
+1. **Android (`AndroidManifest.xml` & `ForgeFableMobilePlugin.kt`):**
+   - Required permissions in `src-tauri/gen/android/app/src/main/AndroidManifest.xml`:
+     - `android.permission.INTERNET`
+     - `android.permission.ACCESS_NETWORK_STATE`
+     - `android.permission.ACCESS_WIFI_STATE`
+     - `android.permission.CHANGE_WIFI_MULTICAST_STATE`
+   - Android drops incoming UDP multicast packets (`224.0.0.251:5353`) by default to conserve battery. `MultiplayerManager` calls `mobile_bridge.set_multicast_lock(true)` while LAN advertising or scanning is active, which acquires a non-reference-counted `WifiManager.MulticastLock("forge_fable_mdns")` in `ForgeFableMobilePlugin.kt` and releases it immediately once scanning/hosting ends.
+
+2. **iOS (`Info.plist`):**
+   - Add the following keys to `src-tauri/gen/apple/forge-and-fable_iOS/Info.plist` so iOS allows LAN mDNS discovery and direct local UDP/QUIC sockets:
+     ```xml
+     <key>NSLocalNetworkUsageDescription</key>
+     <string>Forge &amp; Fable uses your local network to discover and connect directly to nearby co-op tabletop games.</string>
+     <key>NSBonjourServices</key>
+     <array>
+       <string>_forgefable._udp</string>
+     </array>
+     ```
+   - `ForgeFableMobilePlugin.swift` implements `setMulticastLock` as a safe no-op because iOS manages multicast entitlements declaratively via `Info.plist`.
