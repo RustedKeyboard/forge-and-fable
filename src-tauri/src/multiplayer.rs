@@ -12,17 +12,17 @@ use rpg_core::{
 };
 use rpg_llm::{format_party_intents, LlmProvider, PartyIntentEntry};
 use rpg_net::{
-    accept_uni_stream, decode_offline_answer, decode_offline_offer, discover_nat_and_candidates,
-    encode_offline_answer, encode_offline_offer, nostr_join_room, plan_reconnect_sync,
-    punch_to_peer, recv_scene_art_stream, send_scene_art_stream, CandidateBundle, CandidateKind,
-    ClientControl, ControlChannel, ControlReceiver, EventFrame, EventStreamSender,
-    GuestAnswer, HolePunchConfig, HostMetadata, HostOffer, IncomingUniStream, LanDiscoveredHost,
-    LanGameAdvertisement, MdnsAdvertiser, MdnsBrowser, MdnsConfig, NarrativeFrame,
-    NarrativeStreamSender, NatDiagnosticReport, NatDiscoveryConfig, NatType, NetworkCandidate,
-    NostrHostRoom, NostrSignalingConfig, PeerId, PeerIdentity, PeerPresence, PendingPartyIntent,
-    PortMappingLease, PunchSuccess, QuicConnection as Connection, QuicGuestEndpoint,
-    QuicHostEndpoint, ReconnectPlan, RejectCode,
-    RoomCode, SceneArtHeader, ServerControl, SyncKind, TurnInputMode, WIRE_PROTOCOL_VERSION,
+    accept_uni_stream, build_iroh_diagnostic_report, decode_offline_answer, decode_offline_offer,
+    encode_offline_answer, encode_offline_offer, endpoint_id_from_public_key, nostr_join_room,
+    plan_reconnect_sync, recv_scene_art_stream, send_scene_art_stream, CandidateBundle,
+    CandidateKind, ClientControl, ControlChannel, ControlReceiver, EndpointAddr,
+    EndpointBindOptions, EventFrame, EventStreamSender, GuestAnswer, HostMetadata, HostOffer,
+    IncomingUniStream, LanDiscoveredHost, LanGameAdvertisement, MdnsAdvertiser, MdnsBrowser,
+    MdnsConfig, NarrativeFrame, NarrativeStreamSender, NatDiagnosticReport, NatType,
+    NetworkCandidate, NostrHostRoom, NostrSignalingConfig, PeerId, PeerIdentity, PeerPresence,
+    PendingPartyIntent, QuicConnection as Connection, QuicGuestEndpoint, QuicHostEndpoint,
+    ReconnectPlan, RejectCode, RelayUrl, RoomCode, SceneArtHeader, ServerControl, SyncKind,
+    TransportAddr, TurnInputMode, WIRE_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
@@ -97,8 +97,18 @@ pub struct MultiplayerStatusSnapshot {
     pub pending_intents: Vec<PendingPartyIntent>,
     pub party_chat: Vec<PartyChatMessage>,
     pub nat_report: Option<NatDiagnosticReport>,
+    pub relay_url: Option<String>,
     pub connected_nostr_relays: Vec<String>,
     pub lan_advertising: bool,
+}
+
+/// Confirmation returned when the Host validates an offline `FF1-ANS:...` token and adds
+/// the Guest's Ed25519 key to the `iroh` allow-list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineGuestAuthorized {
+    pub guest_peer_id: PeerId,
+    pub guest_display_name: String,
+    pub relay_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,7 +352,6 @@ struct HostRuntime {
     offline_offer_token: String,
     endpoint: Arc<QuicHostEndpoint>,
     nat_report: NatDiagnosticReport,
-    _port_lease: Option<PortMappingLease>,
     connected_nostr_relays: Vec<String>,
     lan_advertising: bool,
     turn_input_mode: TurnInputMode,
@@ -360,8 +369,7 @@ struct HostRuntime {
 
 #[derive(Clone)]
 struct GuestReconnectTarget {
-    host_addr: SocketAddr,
-    host_public_key: [u8; 32],
+    host_endpoint_addr: EndpointAddr,
     room_code: Option<RoomCode>,
     display_name: String,
     assigned_character_id: Option<String>,
@@ -378,7 +386,6 @@ struct GuestRuntime {
     connection: Connection,
     control_tx: mpsc::UnboundedSender<ClientControl>,
     nat_report: Option<NatDiagnosticReport>,
-    _port_lease: Option<PortMappingLease>,
     turn_input_mode: TurnInputMode,
     active_combatant_id: Option<String>,
     current_turn_index: u64,
@@ -404,7 +411,6 @@ struct PendingOfflineJoin {
     endpoint: Arc<QuicGuestEndpoint>,
     offer: HostOffer,
     nat_report: NatDiagnosticReport,
-    port_lease: Option<PortMappingLease>,
     display_name: String,
 }
 
@@ -543,6 +549,10 @@ impl MultiplayerManager {
                 pending_intents: Vec::new(),
                 party_chat: Vec::new(),
                 nat_report: last_nat_report.clone(),
+                relay_url: last_nat_report
+                    .as_ref()
+                    .and_then(|r| r.relay_url.clone())
+                    .or_else(|| settings.multiplayer.effective_relay_settings().relay_url),
                 connected_nostr_relays: Vec::new(),
                 lan_advertising: false,
             },
@@ -556,7 +566,10 @@ impl MultiplayerManager {
                 room_code: Some(host.room_code.as_str().to_string()),
                 offline_offer_token: Some(host.offline_offer_token.clone()),
                 host_peer_id: Some(local_peer_id),
-                host_listen_addr: Some(host.endpoint.local_addr().to_string()),
+                host_listen_addr: Some(format_direct_listen_addr(
+                    host.endpoint.local_addr(),
+                    &host.nat_report,
+                )),
                 assigned_character_id: host.host_character_id.clone(),
                 turn_input_mode: host.turn_input_mode,
                 active_combatant_id: host.active_combatant_id.clone(),
@@ -567,6 +580,12 @@ impl MultiplayerManager {
                 pending_intents: host.pending_intents.clone(),
                 party_chat: host.party_chat.clone(),
                 nat_report: Some(host.nat_report.clone()),
+                relay_url: host
+                    .endpoint
+                    .active_relay_urls()
+                    .into_iter()
+                    .next()
+                    .or_else(|| host.nat_report.relay_url.clone()),
                 connected_nostr_relays: host.connected_nostr_relays.clone(),
                 lan_advertising: host.lan_advertising,
             },
@@ -595,6 +614,12 @@ impl MultiplayerManager {
                 pending_intents: guest.pending_intents.clone(),
                 party_chat: guest.party_chat.clone(),
                 nat_report: guest.nat_report.clone(),
+                relay_url: guest
+                    .endpoint
+                    .active_relay_urls()
+                    .into_iter()
+                    .next()
+                    .or_else(|| guest.nat_report.as_ref().and_then(|r| r.relay_url.clone())),
                 connected_nostr_relays: Vec::new(),
                 lan_advertising: false,
             },
@@ -616,20 +641,15 @@ impl MultiplayerManager {
     // Diagnostics & LAN Discovery
     // ========================================================================
 
-    /// Runs live NAT/firewall diagnostics (LAN IPv4, Global IPv6, UPnP/NAT-PMP, STUN).
+    /// Runs live `iroh` relay + QUIC Address Discovery (QAD on `7842/udp`) reachability diagnostics.
     pub async fn run_nat_diagnostics(&self) -> Result<NatDiagnosticReport, AppError> {
         let settings = self.snapshot_settings()?;
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let endpoint = QuicGuestEndpoint::bind(bind_addr, self.deps.peer_identity.clone()).await?;
-        let nat_cfg = NatDiscoveryConfig {
-            enable_port_mapping: settings.multiplayer.enable_upnp_nat_pmp,
-            stun_servers: settings.multiplayer.stun_servers.clone(),
-            ..NatDiscoveryConfig::default()
-        };
-        let (report, lease) =
-            discover_nat_and_candidates(&endpoint.demux_handle(), &nat_cfg).await;
-        drop(lease);
-        endpoint.close(b"diagnostics_done");
+        let bind_opts =
+            EndpointBindOptions::with_relay(settings.multiplayer.effective_relay_settings());
+        let endpoint = QuicGuestEndpoint::bind(self.deps.peer_identity.clone(), bind_opts).await?;
+        let report =
+            build_iroh_diagnostic_report(&endpoint.endpoint_addr(), endpoint.local_addr().port());
+        endpoint.close().await;
 
         {
             let mut core = self
@@ -732,48 +752,40 @@ impl MultiplayerManager {
             .enable_lan_mdns
             .unwrap_or(settings.multiplayer.enable_lan_mdns);
 
-        let bind_addr = if enable_nat {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        let bind_opts = if enable_nat {
+            EndpointBindOptions::with_relay(settings.multiplayer.effective_relay_settings())
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            EndpointBindOptions::offline_local()
         };
         let endpoint =
-            Arc::new(QuicHostEndpoint::bind(bind_addr, self.deps.peer_identity.clone()).await?);
+            Arc::new(QuicHostEndpoint::bind(self.deps.peer_identity.clone(), bind_opts).await?);
         let local_port = endpoint.local_addr().port();
 
-        let (nat_report, port_lease) = if enable_nat {
-            let nat_cfg = NatDiscoveryConfig {
-                enable_port_mapping: settings.multiplayer.enable_upnp_nat_pmp,
-                stun_servers: settings.multiplayer.stun_servers.clone(),
-                ..NatDiscoveryConfig::default()
-            };
-            discover_nat_and_candidates(&endpoint.demux_handle(), &nat_cfg).await
+        let nat_report = if enable_nat {
+            build_iroh_diagnostic_report(&endpoint.endpoint_addr(), local_port)
         } else {
-            let local_cand = NetworkCandidate {
-                addr: endpoint.local_addr(),
-                kind: CandidateKind::LanV4,
-            };
-            (
-                NatDiagnosticReport {
-                    nat_type: NatType::OpenOrPortMapped,
-                    local_port,
-                    has_global_ipv6: false,
-                    port_mapping: None,
-                    external_addr: Some(endpoint.local_addr()),
-                    stun_observations: Vec::new(),
-                    candidates: vec![local_cand],
-                },
-                None,
-            )
+            let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
+            NatDiagnosticReport {
+                nat_type: NatType::OpenOrPortMapped,
+                local_port,
+                has_global_ipv6: false,
+                port_mapping: None,
+                external_addr: Some(loopback),
+                stun_observations: Vec::new(),
+                candidates: vec![NetworkCandidate {
+                    addr: loopback,
+                    kind: CandidateKind::LanV4,
+                }],
+                relay_url: None,
+                relay_connected: false,
+            }
         };
 
-        let host_bundle = CandidateBundle {
-            peer_id: self.deps.peer_identity.peer_id().clone(),
-            public_key: self.deps.peer_identity.public_key_bytes(),
-            nat_type: nat_report.nat_type.clone(),
-            has_global_ipv6: nat_report.has_global_ipv6,
-            candidates: nat_report.candidates.clone(),
-        };
+        let host_bundle = CandidateBundle::from_endpoint_addr(
+            &self.deps.peer_identity,
+            &endpoint.endpoint_addr(),
+            &nat_report,
+        );
 
         let metadata = HostMetadata {
             campaign_title: campaign_state.title.clone(),
@@ -806,10 +818,6 @@ impl MultiplayerManager {
                 nostr_shutdown_tx = Some(shut_tx);
 
                 let ep_for_nostr = Arc::clone(&endpoint);
-                let host_peer_id = self.deps.peer_identity.peer_id().clone();
-                let local_nat = nat_report.nat_type.clone();
-                let punch_mac_key = room_code.derive_keys().punch_mac_key;
-                let offer_id = room_offer.offer_id;
 
                 let handle = tokio::spawn(async move {
                     loop {
@@ -822,22 +830,9 @@ impl MultiplayerManager {
                                 let Some(ans) = maybe_ans else {
                                     break;
                                 };
+                                // Authorize the Guest's Ed25519 EndpointId immediately;
+                                // iroh handles relay routing and automatic direct P2P upgrade.
                                 ep_for_nostr.authorize_guest(ans.guest_bundle.public_key);
-                                let demux = ep_for_nostr.demux_handle();
-                                let peer_id = host_peer_id.clone();
-                                let nat = local_nat.clone();
-                                tokio::spawn(async move {
-                                    let _ = punch_to_peer(
-                                        &demux,
-                                        &peer_id,
-                                        &nat,
-                                        &ans.guest_bundle,
-                                        offer_id,
-                                        &punch_mac_key,
-                                        &HolePunchConfig::default(),
-                                    )
-                                    .await;
-                                });
                             }
                         }
                     }
@@ -869,6 +864,7 @@ impl MultiplayerManager {
                     port: local_port,
                     addrs: lan_addrs,
                     room_code_required: true,
+                    relay_url: nat_report.relay_url.clone(),
                 };
                 match MdnsAdvertiser::start(ad, MdnsConfig::default()).await {
                     Ok(advertiser) => {
@@ -934,7 +930,6 @@ impl MultiplayerManager {
             offline_offer_token,
             endpoint,
             nat_report: nat_report.clone(),
-            _port_lease: port_lease,
             connected_nostr_relays,
             lan_advertising,
             turn_input_mode,
@@ -966,48 +961,39 @@ impl MultiplayerManager {
         Ok(snapshot)
     }
 
-    /// Host accepts a Guest's offline `FF1-ANS:...` token, allow-lists their Ed25519 key,
-    /// and executes simultaneous UDP hole punching over the Host's shared `DemuxUdpSocket`.
+    /// Host accepts a Guest's offline `FF1-ANS:...` token and adds their Ed25519 key to the
+    /// `iroh` allow-list so they can connect immediately via self-hosted relay or direct P2P.
     pub async fn accept_offline_guest_answer(
         &self,
         answer_token: &str,
-    ) -> Result<PunchSuccess, AppError> {
+    ) -> Result<OfflineGuestAuthorized, AppError> {
         let answer = decode_offline_answer(answer_token)?;
 
-        let (demux, local_nat, offer_id, mac_key) = {
-            let core = self
-                .core
-                .read()
-                .map_err(|_| AppError::LockPoisoned("multiplayer_core".into()))?;
-            let SessionCore::Host(host) = &*core else {
-                return Err(AppError::HostOnly("accept offline guest answers".into()));
-            };
-            if answer.offer_id != host.offline_offer.offer_id {
-                return Err(AppError::Multiplayer(
-                    "Guest answer token does not match this Host's current offline offer".into(),
-                ));
-            }
-            host.endpoint.authorize_guest(answer.guest_bundle.public_key);
-            let mac_key = host.offline_offer.resolve_punch_mac_key(None)?;
-            (
-                host.endpoint.demux_handle(),
-                host.nat_report.nat_type.clone(),
-                host.offline_offer.offer_id,
-                mac_key,
-            )
+        let core = self
+            .core
+            .read()
+            .map_err(|_| AppError::LockPoisoned("multiplayer_core".into()))?;
+        let SessionCore::Host(host) = &*core else {
+            return Err(AppError::HostOnly("accept offline guest answers".into()));
         };
+        if answer.offer_id != host.offline_offer.offer_id {
+            return Err(AppError::Multiplayer(
+                "Guest answer token does not match this Host's current offline offer".into(),
+            ));
+        }
+        let guest_peer_id = host.endpoint.authorize_guest(answer.guest_bundle.public_key);
+        let relay_url = host
+            .endpoint
+            .active_relay_urls()
+            .into_iter()
+            .next()
+            .or_else(|| host.nat_report.relay_url.clone());
 
-        let punch = punch_to_peer(
-            &demux,
-            self.deps.peer_identity.peer_id(),
-            &local_nat,
-            &answer.guest_bundle,
-            offer_id,
-            &mac_key,
-            &HolePunchConfig::default(),
-        )
-        .await?;
-        Ok(punch)
+        Ok(OfflineGuestAuthorized {
+            guest_peer_id,
+            guest_display_name: answer.guest_display_name,
+            relay_url,
+        })
     }
 
     /// Host kicks a Guest peer, revoking their Ed25519 allow-list entry and closing their QUIC connection.
@@ -2174,25 +2160,18 @@ impl MultiplayerManager {
             .to_string();
 
         let room_code = RoomCode::parse(&req.room_code)?;
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let bind_opts =
+            EndpointBindOptions::with_relay(settings.multiplayer.effective_relay_settings());
         let endpoint =
-            Arc::new(QuicGuestEndpoint::bind(bind_addr, self.deps.peer_identity.clone()).await?);
+            Arc::new(QuicGuestEndpoint::bind(self.deps.peer_identity.clone(), bind_opts).await?);
 
-        let nat_cfg = NatDiscoveryConfig {
-            enable_port_mapping: settings.multiplayer.enable_upnp_nat_pmp,
-            stun_servers: settings.multiplayer.stun_servers.clone(),
-            ..NatDiscoveryConfig::default()
-        };
-        let (nat_report, port_lease) =
-            discover_nat_and_candidates(&endpoint.demux_handle(), &nat_cfg).await;
-
-        let guest_bundle = CandidateBundle {
-            peer_id: self.deps.peer_identity.peer_id().clone(),
-            public_key: self.deps.peer_identity.public_key_bytes(),
-            nat_type: nat_report.nat_type.clone(),
-            has_global_ipv6: nat_report.has_global_ipv6,
-            candidates: nat_report.candidates.clone(),
-        };
+        let nat_report =
+            build_iroh_diagnostic_report(&endpoint.endpoint_addr(), endpoint.local_addr().port());
+        let guest_bundle = CandidateBundle::from_endpoint_addr(
+            &self.deps.peer_identity,
+            &endpoint.endpoint_addr(),
+            &nat_report,
+        );
 
         let nostr_cfg = NostrSignalingConfig {
             relays: settings.multiplayer.nostr_relays.clone(),
@@ -2201,35 +2180,24 @@ impl MultiplayerManager {
         let host_offer =
             nostr_join_room(&room_code, display_name.clone(), guest_bundle, nostr_cfg).await?;
 
-        let mac_key = host_offer.resolve_punch_mac_key(Some(&room_code.derive_keys()))?;
-        let punch = punch_to_peer(
-            &endpoint.demux_handle(),
-            self.deps.peer_identity.peer_id(),
-            &nat_report.nat_type,
-            &host_offer.host_bundle,
-            host_offer.offer_id,
-            &mac_key,
-            &HolePunchConfig::default(),
-        )
-        .await?;
+        let host_endpoint_addr = host_offer.host_bundle.to_iroh_endpoint_addr()?;
 
         self.connect_guest_endpoint(
             endpoint,
-            punch.remote_addr,
-            host_offer.host_bundle.public_key,
+            host_endpoint_addr,
             Some(room_code),
             display_name,
             req.character,
             req.existing_character_id,
             None,
             Some(nat_report),
-            port_lease,
+            true,
         )
         .await
     }
 
-    /// Step 1 of offline QR/copy-paste join: decodes `FF1-OFFER:...`, binds a Guest QUIC
-    /// socket, runs NAT discovery, and returns an `FF1-ANS:...` token for the Host.
+    /// Step 1 of offline QR/copy-paste join: decodes `FF1-OFFER:...`, binds a Guest `iroh`
+    /// endpoint, inspects reachability, and returns an `FF1-ANS:...` token for the Host.
     pub async fn create_offline_join_answer(
         &self,
         req: OfflineJoinInitRequest,
@@ -2261,47 +2229,40 @@ impl MultiplayerManager {
         }
 
         let enable_nat = req.enable_nat_discovery.unwrap_or(true);
-        let bind_addr = if enable_nat {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        let bind_opts = if enable_nat {
+            EndpointBindOptions::with_relay(settings.multiplayer.effective_relay_settings())
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            EndpointBindOptions::offline_local()
         };
         let endpoint =
-            Arc::new(QuicGuestEndpoint::bind(bind_addr, self.deps.peer_identity.clone()).await?);
+            Arc::new(QuicGuestEndpoint::bind(self.deps.peer_identity.clone(), bind_opts).await?);
 
-        let (nat_report, port_lease) = if enable_nat {
-            let nat_cfg = NatDiscoveryConfig {
-                enable_port_mapping: settings.multiplayer.enable_upnp_nat_pmp,
-                stun_servers: settings.multiplayer.stun_servers.clone(),
-                ..NatDiscoveryConfig::default()
-            };
-            discover_nat_and_candidates(&endpoint.demux_handle(), &nat_cfg).await
+        let nat_report = if enable_nat {
+            build_iroh_diagnostic_report(&endpoint.endpoint_addr(), endpoint.local_addr().port())
         } else {
-            let cand = NetworkCandidate {
-                addr: endpoint.local_addr(),
-                kind: CandidateKind::LanV4,
-            };
-            (
-                NatDiagnosticReport {
-                    nat_type: NatType::OpenOrPortMapped,
-                    local_port: endpoint.local_addr().port(),
-                    has_global_ipv6: false,
-                    port_mapping: None,
-                    external_addr: Some(endpoint.local_addr()),
-                    stun_observations: Vec::new(),
-                    candidates: vec![cand],
-                },
-                None,
-            )
+            let loopback =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), endpoint.local_addr().port());
+            NatDiagnosticReport {
+                nat_type: NatType::OpenOrPortMapped,
+                local_port: loopback.port(),
+                has_global_ipv6: false,
+                port_mapping: None,
+                external_addr: Some(loopback),
+                stun_observations: Vec::new(),
+                candidates: vec![NetworkCandidate {
+                    addr: loopback,
+                    kind: CandidateKind::LanV4,
+                }],
+                relay_url: None,
+                relay_connected: false,
+            }
         };
 
-        let guest_bundle = CandidateBundle {
-            peer_id: self.deps.peer_identity.peer_id().clone(),
-            public_key: self.deps.peer_identity.public_key_bytes(),
-            nat_type: nat_report.nat_type.clone(),
-            has_global_ipv6: nat_report.has_global_ipv6,
-            candidates: nat_report.candidates.clone(),
-        };
+        let guest_bundle = CandidateBundle::from_endpoint_addr(
+            &self.deps.peer_identity,
+            &endpoint.endpoint_addr(),
+            &nat_report,
+        );
 
         let answer = GuestAnswer::new(offer.offer_id, display_name.clone(), guest_bundle);
         let answer_token = encode_offline_answer(&answer)?;
@@ -2316,21 +2277,20 @@ impl MultiplayerManager {
 
         let mut pending = self.pending_offline_join.lock().await;
         if let Some(prev) = pending.take() {
-            prev.endpoint.close(b"replaced_pending_join");
+            prev.endpoint.close().await;
         }
         *pending = Some(PendingOfflineJoin {
             endpoint,
             offer,
             nat_report,
-            port_lease,
             display_name,
         });
 
         Ok(resp)
     }
 
-    /// Step 2 of offline QR/copy-paste join: punches through to the Host once the Host
-    /// accepts the `FF1-ANS:...` token, then connects via pinned Ed25519 QUIC.
+    /// Step 2 of offline QR/copy-paste join: connects to the Host via `iroh` once the Host
+    /// has authorized the Guest's `FF1-ANS:...` token.
     pub async fn complete_offline_join(
         self: &Arc<Self>,
         req: CompleteOfflineJoinRequest,
@@ -2346,34 +2306,23 @@ impl MultiplayerManager {
                 )
             })?;
 
-        let mac_key = pending.offer.resolve_punch_mac_key(None)?;
-        let punch = punch_to_peer(
-            &pending.endpoint.demux_handle(),
-            self.deps.peer_identity.peer_id(),
-            &pending.nat_report.nat_type,
-            &pending.offer.host_bundle,
-            pending.offer.offer_id,
-            &mac_key,
-            &HolePunchConfig::default(),
-        )
-        .await?;
+        let host_endpoint_addr = pending.offer.host_bundle.to_iroh_endpoint_addr()?;
 
         self.connect_guest_endpoint(
             pending.endpoint,
-            punch.remote_addr,
-            pending.offer.host_bundle.public_key,
+            host_endpoint_addr,
             None,
             pending.display_name,
             req.character,
             req.existing_character_id,
             None,
             Some(pending.nat_report),
-            pending.port_lease,
+            true,
         )
         .await
     }
 
-    /// Direct pinned QUIC join to an authorized Host socket address (LAN direct / tests).
+    /// Direct pinned `iroh` QUIC join to an authorized Host socket address (LAN direct / tests).
     pub async fn join_campaign_direct(
         self: &Arc<Self>,
         req: DirectJoinRequest,
@@ -2397,30 +2346,37 @@ impl MultiplayerManager {
             AppError::InvalidInput(format!("invalid host_addr '{}': {e}", req.host_addr))
         })?;
         let host_public_key = decode_hex_32(&req.host_public_key_hex)?;
+        let host_id = endpoint_id_from_public_key(&host_public_key)?;
 
-        let bind_addr = if host_addr.is_ipv4() {
-            if host_addr.ip().is_loopback() {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-            } else {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            }
+        let relay_settings = settings.multiplayer.effective_relay_settings();
+        let bind_opts = if host_addr.ip().is_loopback() {
+            EndpointBindOptions::offline_local()
         } else {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+            EndpointBindOptions::with_relay(relay_settings.clone())
         };
         let endpoint =
-            Arc::new(QuicGuestEndpoint::bind(bind_addr, self.deps.peer_identity.clone()).await?);
+            Arc::new(QuicGuestEndpoint::bind(self.deps.peer_identity.clone(), bind_opts).await?);
+
+        let mut transport_addrs = vec![TransportAddr::Ip(host_addr)];
+        if !host_addr.ip().is_loopback() {
+            if let Some(ref raw_relay) = relay_settings.relay_url {
+                if let Ok(url) = RelayUrl::from_str(raw_relay) {
+                    transport_addrs.push(TransportAddr::Relay(url));
+                }
+            }
+        }
+        let host_endpoint_addr = EndpointAddr::from_parts(host_id, transport_addrs);
 
         self.connect_guest_endpoint(
             endpoint,
-            host_addr,
-            host_public_key,
+            host_endpoint_addr,
             None,
             display_name,
             req.character,
             req.existing_character_id,
             req.reconnect_last_seq,
             None,
-            None,
+            false,
         )
         .await
     }
@@ -2451,29 +2407,30 @@ impl MultiplayerManager {
             let _ = self.leave_session(Some("reconnecting".into())).await;
         }
 
-        let bind_addr = if target.host_addr.is_ipv4() {
-            if target.host_addr.ip().is_loopback() {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-            } else {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            }
+        let settings = self.snapshot_settings()?;
+        let is_loopback_only = target.host_endpoint_addr.relay_urls().next().is_none()
+            && target
+                .host_endpoint_addr
+                .ip_addrs()
+                .all(|a| a.ip().is_loopback());
+        let bind_opts = if is_loopback_only {
+            EndpointBindOptions::offline_local()
         } else {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+            EndpointBindOptions::with_relay(settings.multiplayer.effective_relay_settings())
         };
         let endpoint =
-            Arc::new(QuicGuestEndpoint::bind(bind_addr, self.deps.peer_identity.clone()).await?);
+            Arc::new(QuicGuestEndpoint::bind(self.deps.peer_identity.clone(), bind_opts).await?);
 
         self.connect_guest_endpoint(
             endpoint,
-            target.host_addr,
-            target.host_public_key,
+            target.host_endpoint_addr,
             target.room_code,
             target.display_name,
             None,
             target.assigned_character_id,
             Some(target.last_synced_seq),
             None,
-            None,
+            false,
         )
         .await
     }
@@ -2482,20 +2439,15 @@ impl MultiplayerManager {
     async fn connect_guest_endpoint(
         self: &Arc<Self>,
         endpoint: Arc<QuicGuestEndpoint>,
-        host_addr: SocketAddr,
-        host_public_key: [u8; 32],
+        host_endpoint_addr: EndpointAddr,
         room_code: Option<RoomCode>,
         display_name: String,
         character: Option<CharacterSheet>,
         existing_character_id: Option<String>,
         reconnect_last_seq: Option<u64>,
         nat_report: Option<NatDiagnosticReport>,
-        port_lease: Option<PortMappingLease>,
+        retry_auth_race: bool,
     ) -> Result<MultiplayerStatusSnapshot, AppError> {
-        let verified = endpoint.connect_pinned(host_addr, host_public_key).await?;
-        let connection = verified.connection;
-        let mut control = ControlChannel::open_guest(&connection).await?;
-
         let handshake = if let Some(last_seen_seq) = reconnect_last_seq {
             ClientControl::ReconnectFromSeq {
                 protocol_version: WIRE_PROTOCOL_VERSION,
@@ -2511,48 +2463,115 @@ impl MultiplayerManager {
                 existing_character_id: existing_character_id.clone(),
             }
         };
-        control.send_client(&handshake).await?;
 
-        let accepted = match tokio::time::timeout(Duration::from_secs(10), control.recv_server())
-            .await
-        {
-            Ok(Ok(Some(ServerControl::JoinAccepted {
-                campaign_id,
-                campaign_title,
-                assigned_character_id,
-                host_peer_id,
-                current_seq,
-                party_roster,
-            }))) => (
-                campaign_id,
-                campaign_title,
-                assigned_character_id,
-                host_peer_id,
-                current_seq,
-                party_roster,
-            ),
-            Ok(Ok(Some(ServerControl::JoinRejected { code, reason }))) => {
-                endpoint.close(b"join_rejected");
-                return Err(AppError::Multiplayer(format!(
-                    "Host rejected join ({code:?}): {reason}"
-                )));
+        // When joining via Nostr Room Code or Offline QR, the Guest's QUIC Initial can arrive
+        // briefly before the Host finishes processing the Guest's allow-list entry. Retry a
+        // few times with short backoff before failing.
+        let max_attempts = if retry_auth_race { 6 } else { 1 };
+        let mut last_err: Option<AppError> = None;
+        let mut established = None;
+
+        for attempt in 0..max_attempts {
+            let verified = match endpoint.connect_addr(host_endpoint_addr.clone()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(AppError::Net(e));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let connection = verified.connection;
+            let mut control = match ControlChannel::open_guest(&connection).await {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(AppError::Net(e));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if let Err(e) = control.send_client(&handshake).await {
+                last_err = Some(AppError::Net(e));
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    continue;
+                }
+                break;
             }
-            Ok(Ok(_)) => {
-                endpoint.close(b"unexpected_handshake");
-                return Err(AppError::Multiplayer(
-                    "unexpected response from Host during join handshake".into(),
-                ));
+
+            match tokio::time::timeout(Duration::from_secs(10), control.recv_server()).await {
+                Ok(Ok(Some(ServerControl::JoinAccepted {
+                    campaign_id,
+                    campaign_title,
+                    assigned_character_id,
+                    host_peer_id,
+                    current_seq,
+                    party_roster,
+                }))) => {
+                    established = Some((
+                        connection,
+                        control,
+                        (
+                            campaign_id,
+                            campaign_title,
+                            assigned_character_id,
+                            host_peer_id,
+                            current_seq,
+                            party_roster,
+                        ),
+                    ));
+                    break;
+                }
+                Ok(Ok(Some(ServerControl::JoinRejected { code, reason }))) => {
+                    endpoint.close().await;
+                    return Err(AppError::Multiplayer(format!(
+                        "Host rejected join ({code:?}): {reason}"
+                    )));
+                }
+                Ok(Ok(None)) => {
+                    // Connection closed by Host before JoinAccepted (e.g., PeerAllowList race).
+                    last_err = Some(AppError::Multiplayer(
+                        "Host closed connection before confirming join".into(),
+                    ));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    break;
+                }
+                Ok(Ok(_)) => {
+                    endpoint.close().await;
+                    return Err(AppError::Multiplayer(
+                        "unexpected response from Host during join handshake".into(),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(AppError::Net(e));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    endpoint.close().await;
+                    return Err(AppError::Multiplayer(
+                        "timed out waiting for Host join confirmation".into(),
+                    ));
+                }
             }
-            Ok(Err(e)) => {
-                endpoint.close(b"handshake_error");
-                return Err(AppError::Net(e));
-            }
-            Err(_) => {
-                endpoint.close(b"handshake_timeout");
-                return Err(AppError::Multiplayer(
-                    "timed out waiting for Host join confirmation".into(),
-                ));
-            }
+        }
+
+        let Some((connection, control, accepted)) = established else {
+            endpoint.close().await;
+            return Err(last_err.unwrap_or_else(|| {
+                AppError::Multiplayer("failed to establish iroh QUIC session with Host".into())
+            }));
         };
 
         let (
@@ -2588,8 +2607,7 @@ impl MultiplayerManager {
         });
 
         let reconnect_target = GuestReconnectTarget {
-            host_addr,
-            host_public_key,
+            host_endpoint_addr,
             room_code,
             display_name: display_name.clone(),
             assigned_character_id: Some(assigned_character_id.clone()),
@@ -2607,7 +2625,6 @@ impl MultiplayerManager {
             connection,
             control_tx: ctrl_tx,
             nat_report: nat_report.clone(),
-            _port_lease: port_lease,
             turn_input_mode: TurnInputMode::ExplorationGather,
             active_combatant_id: None,
             current_turn_index: 0,
@@ -3012,7 +3029,7 @@ impl MultiplayerManager {
             for t in guest.tasks.drain(..) {
                 t.abort();
             }
-            guest.endpoint.close(b"guest_offline");
+            guest.endpoint.close_now();
             *core = SessionCore::Offline {
                 last_reconnect: Some(guest.reconnect_target),
                 last_nat_report: guest.nat_report,
@@ -3275,7 +3292,7 @@ impl MultiplayerManager {
 
         // Clear any pending offline join socket.
         if let Some(pending) = self.pending_offline_join.lock().await.take() {
-            pending.endpoint.close(b"cancelled");
+            pending.endpoint.close().await;
         }
 
         let prev = {
@@ -3325,7 +3342,7 @@ impl MultiplayerManager {
                 for sink in host.guests.values() {
                     sink.connection.close(0u32.into(), close_reason.as_bytes());
                 }
-                host.endpoint.close(close_reason.as_bytes());
+                host.endpoint.close().await;
                 for task in host.tasks.drain(..) {
                     task.abort();
                 }
@@ -3339,7 +3356,7 @@ impl MultiplayerManager {
                 });
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 guest.connection.close(0u32.into(), close_reason.as_bytes());
-                guest.endpoint.close(close_reason.as_bytes());
+                guest.endpoint.close().await;
                 for task in guest.tasks.drain(..) {
                     task.abort();
                 }
@@ -4064,6 +4081,16 @@ fn broadcast_narrative_to_guests(
     for sink in guests.values() {
         let _ = sink.narrative_tx.send(frame.clone());
     }
+}
+
+fn format_direct_listen_addr(bound: SocketAddr, nat_report: &NatDiagnosticReport) -> String {
+    if !bound.ip().is_unspecified() {
+        return bound.to_string();
+    }
+    if let Some(cand) = nat_report.candidates.first() {
+        return cand.addr.to_string();
+    }
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound.port()).to_string()
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

@@ -1,4 +1,4 @@
-use quinn::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use rpg_core::{
     CampaignState, CharacterSheet, GameEvent, GameEventPayload, LevelUpSpec, RestKind, RollMode,
     RollOutcome,
@@ -724,8 +724,9 @@ pub enum IncomingUniStream {
 pub async fn accept_uni_stream(conn: &Connection) -> Result<Option<IncomingUniStream>, NetError> {
     let mut recv = match conn.accept_uni().await {
         Ok(r) => r,
-        Err(quinn::ConnectionError::ApplicationClosed(_))
-        | Err(quinn::ConnectionError::LocallyClosed) => return Ok(None),
+        Err(ConnectionError::ApplicationClosed(_)) | Err(ConnectionError::LocallyClosed) => {
+            return Ok(None)
+        }
         Err(e) => return Err(NetError::Quic(format!("accept_uni failed: {e}"))),
     };
 

@@ -33,12 +33,13 @@ interface NatPresentation {
 export function describeNatType(nat: NatType | null | undefined, report?: NatDiagnosticReport | null): NatPresentation {
   if (!nat) {
     return {
-      label: 'NAT Not Tested',
-      shortLabel: 'NAT Untested',
+      label: 'Network Not Tested',
+      shortLabel: 'Untested',
       toneClass: 'border-obsidian-600 bg-obsidian-850 text-parchment-300',
       dotClass: 'bg-parchment-400',
-      summary: 'Run NAT diagnostics to verify direct peer-to-peer UDP/QUIC reachability.',
-      guidance: 'Click "Test NAT" to check LAN IPv4, Global IPv6, UPnP/NAT-PMP, and STUN.',
+      summary:
+        'Run reachability diagnostics to verify self-hosted Iroh relay connectivity and QUIC Address Discovery (7842/udp).',
+      guidance: 'Click "Test Relay" to verify relay status and reflexive public UDP discovery.',
       tier: 'slate',
     };
   }
@@ -56,19 +57,21 @@ export function describeNatType(nat: NatType | null | undefined, report?: NatDia
         toneClass: 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200',
         dotClass: 'bg-emerald-400',
         summary:
-          'Your router has an open public address or automatic UPnP/NAT-PMP port mapping. Any peer — even behind strict mobile CGNAT — can connect directly.',
-        guidance: 'Ideal for hosting campaigns with zero relay servers.',
+          'Your device has a direct public address. Peers connect over Iroh QUIC and upgrade straight to direct P2P.',
+        guidance: 'Ideal for hosting campaigns with automatic direct P2P and relay fallback.',
         tier: 'green',
       };
     case 'endpoint_independent_cone':
       return {
-        label: 'Direct P2P Ready (Cone NAT)',
-        shortLabel: 'Cone NAT',
+        label: report?.relay_connected
+          ? 'Relay + Direct P2P Ready (QAD)'
+          : 'Direct P2P Ready (QAD)',
+        shortLabel: 'Relay + P2P',
         toneClass: 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200',
         dotClass: 'bg-emerald-400',
         summary:
-          'Endpoint-Independent Mapping detected. Simultaneous UDP hole punching works reliably with both Cone and Symmetric peers.',
-        guidance: 'Great for hosting or joining over Room Codes, LAN, or Offline QR.',
+          'Self-hosted Iroh relay connected and QUIC Address Discovery (7842/udp) found your public UDP address for direct P2P hole punching.',
+        guidance: 'Ready to host or join over Room Codes, LAN, or Offline QR.',
         tier: 'green',
       };
     case 'symmetric_sequential':
@@ -77,31 +80,36 @@ export function describeNatType(nat: NatType | null | undefined, report?: NatDia
         shortLabel: 'Symmetric (Seq)',
         toneClass: 'border-amber-500/50 bg-amber-500/15 text-amber-200',
         dotClass: 'bg-amber-400',
-        summary: `Your router allocates sequential UDP ports (delta ${nat.delta}). Direct P2P works against Open/Cone hosts and via sequential port prediction.`,
-        guidance:
-          'Works cleanly when joining a Cone/Open Host, or enable UPnP on your router / switch to Wi-Fi IPv6 if hosting.',
+        summary: `Symmetric NAT detected. Connections route immediately through our self-hosted Iroh relay and upgrade to direct P2P whenever reachable.`,
+        guidance: 'Multiplayer works reliably through the self-hosted relay.',
         tier: 'amber',
       };
     case 'symmetric_random':
       return {
-        label: 'Strict Symmetric NAT / CGNAT',
-        shortLabel: 'Strict NAT',
-        toneClass: 'border-amber-500/55 bg-amber-500/15 text-amber-200',
-        dotClass: 'bg-amber-400',
-        summary:
-          'Strict Symmetric NAT or carrier-grade NAT (common on cellular 4G/5G). You can join Open/Cone Hosts directly, or connect via IPv6 / same Wi-Fi LAN.',
-        guidance:
-          'If both Host and Guest have Strict Symmetric NAT without IPv6, have the player on home Wi-Fi (Cone/UPnP) host the campaign, or enable UPnP / IPv6.',
-        tier: 'amber',
+        label: report?.relay_connected
+          ? 'Self-Hosted Relay Connected (Strict NAT)'
+          : 'Strict Symmetric NAT / CGNAT',
+        shortLabel: report?.relay_connected ? 'Relay Active' : 'Strict NAT',
+        toneClass: report?.relay_connected
+          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+          : 'border-amber-500/55 bg-amber-500/15 text-amber-200',
+        dotClass: report?.relay_connected ? 'bg-emerald-400' : 'bg-amber-400',
+        summary: report?.relay_connected
+          ? 'Connected to our self-hosted Iroh relay. Strict NAT / CGNAT peers can host and join reliably, upgrading to direct P2P when possible.'
+          : 'Strict Symmetric NAT or CGNAT detected without relay connectivity.',
+        guidance: report?.relay_connected
+          ? 'Traffic is end-to-end encrypted with Ed25519 TLS 1.3 through our self-hosted relay.'
+          : 'Check your Self-Hosted Iroh Relay URL in Settings → Multiplayer.',
+        tier: report?.relay_connected ? 'green' : 'amber',
       };
     case 'udp_blocked_or_offline':
       return {
-        label: 'UDP Blocked or Offline',
+        label: 'Relay Unreachable / Offline',
         shortLabel: 'LAN Only / Offline',
         toneClass: 'border-red-500/50 bg-red-500/15 text-red-200',
         dotClass: 'bg-red-400',
         summary:
-          'No STUN servers responded. Outbound UDP may be blocked by a strict firewall, or you are offline.',
+          'Unable to reach the configured self-hosted Iroh relay or discover a public UDP address.',
         guidance:
           'Same-network LAN play (mDNS / Offline QR tokens) still works without internet access.',
         tier: 'red',
@@ -159,9 +167,9 @@ export function NatDiagnosticsBadge({
             </span>
           )}
 
-          {report?.port_mapping && (
+          {report?.relay_connected && report.relay_url && (
             <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-              {report.port_mapping === 'upnp_igd' ? 'UPnP IGD' : 'NAT-PMP'}
+              Relay: {report.relay_url.replace(/^https?:\/\//, '').replace(/\/$/, '')}
             </span>
           )}
         </div>
@@ -179,7 +187,7 @@ export function NatDiagnosticsBadge({
               ) : (
                 <RefreshCw className="h-3 w-3" />
               )}
-              {testing ? 'Testing...' : 'Test NAT'}
+              {testing ? 'Testing...' : 'Test Relay'}
             </button>
           )}
           {report && (
@@ -211,8 +219,8 @@ export function NatDiagnosticsBadge({
         <div className="border-t border-obsidian-800 pt-2 space-y-1.5 font-mono text-[10px] text-parchment-400">
           <div className="flex flex-wrap gap-x-4 gap-y-1">
             <span>Local UDP Port: {report.local_port}</span>
-            <span>External: {report.external_addr ?? 'None'}</span>
-            <span>STUN Replies: {report.stun_observations.length}</span>
+            <span>External (QAD): {report.external_addr ?? 'None'}</span>
+            <span>Relay: {report.relay_url ?? 'Disabled'}</span>
           </div>
           {report.candidates.length > 0 && (
             <div>

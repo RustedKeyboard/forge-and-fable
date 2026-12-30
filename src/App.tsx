@@ -71,14 +71,9 @@ const DEFAULT_MP_SETTINGS: MultiplayerSettings = {
   display_name: 'Adventurer',
   max_party_size: 4,
   enable_lan_mdns: true,
-  enable_upnp_nat_pmp: true,
   enable_nostr_signaling: true,
   nostr_relays: ['wss://relay.damus.io', 'wss://nos.lol', 'wss://relay.primal.net'],
-  stun_servers: [
-    'stun.l.google.com:19302',
-    'stun.cloudflare.com:3478',
-    'stun1.l.google.com:19302',
-  ],
+  relay_url: 'https://ffrelay.rustedkeyboard.com/',
   auto_sync_scene_art: true,
 };
 
@@ -1251,7 +1246,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setShowMultiplayerModal(true)}
-            title="Zero-Relay P2P Multiplayer Lobby & NAT Diagnostics"
+            title="P2P Multiplayer Lobby & Relay Diagnostics"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
               mpRole === 'host'
                 ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'

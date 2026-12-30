@@ -137,7 +137,7 @@ impl AppError {
             Self::DownloadFailed(_) => "download_failed",
             Self::MobileBridge(_) => "mobile_bridge_error",
             Self::Net(err) => match err {
-                NetError::HolePunchFailed { .. } => "nat_traversal_failed",
+                NetError::Relay(_) => "multiplayer_relay_error",
                 NetError::Signaling(_) | NetError::Nostr(_) | NetError::InvalidRoomCode(_) => {
                     "multiplayer_signaling_error"
                 }

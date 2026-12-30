@@ -54,7 +54,7 @@ import type {
   OfflineJoinPendingResponse,
   PartyChatMessage,
   PublicSettingsView,
-  PunchSuccess,
+  OfflineGuestAuthorized,
   RegenerateTurnRequest,
   RewindResponse,
   RolledAbilitySet,
@@ -210,18 +210,13 @@ const previewStore = {
       display_name: 'Adventurer',
       max_party_size: 4,
       enable_lan_mdns: true,
-      enable_upnp_nat_pmp: true,
       enable_nostr_signaling: true,
       nostr_relays: [
         'wss://relay.damus.io',
         'wss://nos.lol',
         'wss://relay.primal.net',
       ],
-      stun_servers: [
-        'stun.l.google.com:19302',
-        'stun.cloudflare.com:3478',
-        'stun1.l.google.com:19302',
-      ],
+      relay_url: 'https://ffrelay.rustedkeyboard.com/',
       auto_sync_scene_art: true,
     },
   } as AppSettings,
@@ -247,6 +242,7 @@ const previewStore = {
     pending_intents: [],
     party_chat: [],
     nat_report: null,
+    relay_url: 'https://ffrelay.rustedkeyboard.com/',
     connected_nostr_relays: [],
     lan_advertising: false,
   } as MultiplayerStatusSnapshot,
@@ -1480,18 +1476,21 @@ export const api = {
       return invoke<NatDiagnosticReport>('run_nat_diagnostics');
     }
     await delay(280);
+    const configuredRelay = previewStore.settings.multiplayer.relay_url.trim() || null;
     const report: NatDiagnosticReport = {
       nat_type: { kind: 'endpoint_independent_cone' },
       local_port: 49152,
       has_global_ipv6: true,
-      port_mapping: previewStore.settings.multiplayer.enable_upnp_nat_pmp ? 'upnp_igd' : null,
+      port_mapping: null,
       external_addr: '203.0.113.42:49152',
-      stun_observations: ['203.0.113.42:49152', '203.0.113.42:49152'],
+      stun_observations: ['203.0.113.42:49152'],
       candidates: [
         { addr: '192.168.1.44:49152', kind: 'lan_v4' },
         { addr: '[2001:db8::44]:49152', kind: 'global_v6' },
         { addr: '203.0.113.42:49152', kind: 'stun_reflexive' },
       ],
+      relay_url: configuredRelay,
+      relay_connected: configuredRelay !== null,
     };
     previewStore.multiplayer.nat_report = report;
     emitPreviewMultiplayer({ event: 'natUpdated', data: { report } });
@@ -1553,6 +1552,7 @@ export const api = {
       pending_intents: [],
       party_chat: [],
       nat_report: natReport,
+      relay_url: natReport.relay_url ?? null,
       connected_nostr_relays:
         request.enable_nostr === false ? [] : [...previewStore.settings.multiplayer.nostr_relays],
       lan_advertising: request.enable_lan_mdns !== false,
@@ -1590,16 +1590,15 @@ export const api = {
     };
   },
 
-  async acceptOfflineGuestAnswer(answerToken: string): Promise<PunchSuccess> {
+  async acceptOfflineGuestAnswer(answerToken: string): Promise<OfflineGuestAuthorized> {
     if (isTauriRuntime()) {
-      return invoke<PunchSuccess>('accept_offline_guest_answer', { answerToken });
+      return invoke<OfflineGuestAuthorized>('accept_offline_guest_answer', { answerToken });
     }
-    await delay(250);
+    await delay(200);
     return {
-      remote_addr: '192.168.1.99:51234',
-      path_kind: 'lan_v4',
-      elapsed_ms: 42,
-      probes_sent: 2,
+      guest_peer_id: 'PRVW9G4T2K7M1X8P',
+      guest_display_name: 'Preview Guest',
+      relay_url: previewStore.settings.multiplayer.relay_url.trim() || null,
     };
   },
 

@@ -27,7 +27,7 @@ import type {
   MultiplayerSettings,
   MultiplayerStatusSnapshot,
   OfflineJoinPendingResponse,
-  PunchSuccess,
+  OfflineGuestAuthorized,
   Species,
 } from '../../types/ipc';
 import {
@@ -153,8 +153,10 @@ export function MultiplayerModal({
   // Host active offline-answer accept state
   const [showHostOffline, setShowHostOffline] = useState(false);
   const [guestAnswerInput, setGuestAnswerInput] = useState('');
-  const [punchingAnswer, setPunchingAnswer] = useState(false);
-  const [lastPunchResult, setLastPunchResult] = useState<PunchSuccess | null>(null);
+  const [authorizingAnswer, setAuthorizingAnswer] = useState(false);
+  const [lastAuthorizedGuest, setLastAuthorizedGuest] = useState<OfflineGuestAuthorized | null>(
+    null,
+  );
 
   // Join shared hero builder state
   const [guestDisplayName, setGuestDisplayName] = useState(
@@ -255,20 +257,20 @@ export function MultiplayerModal({
 
   async function handleAcceptOfflineAnswer() {
     if (!guestAnswerInput.trim()) return;
-    setPunchingAnswer(true);
+    setAuthorizingAnswer(true);
     setError(null);
-    setLastPunchResult(null);
+    setLastAuthorizedGuest(null);
     try {
-      const punch = await api.acceptOfflineGuestAnswer(guestAnswerInput.trim());
-      setLastPunchResult(punch);
+      const authorized = await api.acceptOfflineGuestAnswer(guestAnswerInput.trim());
+      setLastAuthorizedGuest(authorized);
       setGuestAnswerInput('');
       setNotice(
-        `Direct UDP hole-punch succeeded via ${formatSnakeLabel(punch.path_kind)} (${punch.remote_addr}, ${punch.elapsed_ms}ms). Guest can now complete QUIC join!`,
+        `Authorized ${authorized.guest_display_name} (${authorized.guest_peer_id.slice(0, 8)}). Guest can now click "Connect to Table"!`,
       );
     } catch (err) {
       setError(formatError(err));
     } finally {
-      setPunchingAnswer(false);
+      setAuthorizingAnswer(false);
     }
   }
 
@@ -357,7 +359,7 @@ export function MultiplayerModal({
       setOfflinePending(pending);
       onStatusUpdated({ ...status, nat_report: pending.nat_report });
       setNotice(
-        `Answer generated for "${pending.campaign_title}" (${pending.host_display_name}). Send the FF1-ANS token to the Host, then click "Punch & Join".`,
+        `Answer generated for "${pending.campaign_title}" (${pending.host_display_name}). Send the FF1-ANS token to the Host, then click "Connect to Table".`,
       );
     } catch (err) {
       setError(formatError(err));
@@ -453,7 +455,7 @@ export function MultiplayerModal({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h2 className="truncate font-serif text-base font-bold text-parchment-50 sm:text-lg">
-                  Zero-Relay P2P Multiplayer
+                  P2P Multiplayer
                 </h2>
                 <span
                   className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
@@ -583,10 +585,16 @@ export function MultiplayerModal({
                       Hosting: {status.campaign_title}
                     </div>
                     <div className="text-[11px] text-parchment-300">
-                      Direct Ed25519-pinned QUIC · Zero relay servers · Host LLM &amp; SQLite authoritative
+                      Ed25519-pinned Iroh QUIC · Self-hosted relay + Direct P2P upgrade · Host LLM &amp; SQLite authoritative
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    {status.relay_url && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-amber-200">
+                        <Radio className="h-3 w-3" />
+                        Relay: {status.relay_url.replace(/^https?:\/\//, '').replace(/\/$/, '')}
+                      </span>
+                    )}
                     {status.lan_advertising && (
                       <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-emerald-200">
                         <Wifi className="h-3 w-3" />
@@ -728,20 +736,21 @@ export function MultiplayerModal({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <button
                             type="button"
-                            disabled={punchingAnswer || !guestAnswerInput.trim()}
+                            disabled={authorizingAnswer || !guestAnswerInput.trim()}
                             onClick={() => void handleAcceptOfflineAnswer()}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-obsidian-950 hover:bg-amber-400 disabled:opacity-40"
                           >
-                            {punchingAnswer ? (
+                            {authorizingAnswer ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
                               <Link2 className="h-3.5 w-3.5" />
                             )}
-                            {punchingAnswer ? 'Punching UDP...' : 'Accept Answer & Hole-Punch'}
+                            {authorizingAnswer ? 'Authorizing...' : 'Authorize Guest'}
                           </button>
-                          {lastPunchResult && (
+                          {lastAuthorizedGuest && (
                             <span className="font-mono text-[11px] text-emerald-300">
-                              ✓ Punched {lastPunchResult.remote_addr} ({lastPunchResult.elapsed_ms}ms)
+                              ✓ Authorized {lastAuthorizedGuest.guest_display_name} (
+                              {lastAuthorizedGuest.guest_peer_id.slice(0, 8)})
                             </span>
                           )}
                         </div>
@@ -835,8 +844,9 @@ export function MultiplayerModal({
                       </span>
                     </div>
                     <p className="text-[11px] text-parchment-400">
-                      Your device runs the DM LLM and authoritative SQLite save. Guests connect
-                      directly via QUIC with zero third-party relay servers.
+                      Your device runs the DM LLM and authoritative SQLite save. Guests connect via
+                      Ed25519-pinned Iroh QUIC using our self-hosted relay with automatic direct P2P
+                      upgrade.
                     </p>
                   </div>
 
@@ -906,7 +916,7 @@ export function MultiplayerModal({
                         onChange={(e) => setEnableNatDiscovery(e.target.checked)}
                         className="accent-amber-500"
                       />
-                      UPnP / NAT-PMP &amp; STUN Discovery
+                      Self-Hosted Iroh Relay &amp; QAD Discovery
                     </label>
                   </div>
 
@@ -1090,8 +1100,9 @@ export function MultiplayerModal({
                     />
                   </div>
                   <p className="text-[11px] text-parchment-400">
-                    End-to-end encrypted candidate exchange via ephemeral Nostr relays, followed by
-                    automatic UDP hole punching and direct Ed25519-pinned QUIC.
+                    End-to-end encrypted EndpointAddr exchange via ephemeral Nostr relays, followed
+                    by Ed25519-pinned Iroh QUIC via our self-hosted relay with automatic direct P2P
+                    upgrade.
                   </p>
                   <button
                     type="submit"
@@ -1103,7 +1114,7 @@ export function MultiplayerModal({
                     ) : (
                       <Link2 className="h-4 w-4" />
                     )}
-                    {busy ? 'Punching & Connecting...' : 'Join by Room Code'}
+                    {busy ? 'Connecting...' : 'Join by Room Code'}
                   </button>
                 </form>
               )}
@@ -1220,7 +1231,7 @@ export function MultiplayerModal({
                         <QrCodeCard
                           value={offlinePending.answer_token}
                           label={`Step 2: Send Answer to ${offlinePending.host_display_name} ("${offlinePending.campaign_title}")`}
-                          sublabel="Once the Host pastes your answer and clicks Accept, click Punch & Join below."
+                          sublabel="Once the Host pastes your answer and clicks Authorize Guest, click Connect to Table below."
                           sizePx={160}
                         />
                         <button
@@ -1234,7 +1245,7 @@ export function MultiplayerModal({
                           ) : (
                             <Link2 className="h-4 w-4" />
                           )}
-                          {busy ? 'Punching & Connecting...' : 'Step 3: Punch & Join Table'}
+                          {busy ? 'Connecting...' : 'Step 3: Connect to Table'}
                         </button>
                       </div>
                     )}

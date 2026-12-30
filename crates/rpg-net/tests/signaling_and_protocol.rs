@@ -11,14 +11,14 @@ use rpg_core::{
 };
 use rpg_net::{
     accept_uni_stream, decode_offline_answer, decode_offline_offer, encode_offline_answer,
-    encode_offline_offer, nostr_join_room, plan_reconnect_sync, punch_to_peer,
-    recv_scene_art_stream, send_scene_art_stream, CandidateBundle, CandidateKind, ClientControl,
-    ControlChannel, EventFrame, EventStreamSender, GuestAnswer, HolePunchConfig, HostMetadata,
-    HostOffer, IncomingUniStream, LanGameAdvertisement, MdnsAdvertiser, MdnsBrowser, MdnsConfig,
+    encode_offline_offer, nostr_join_room, plan_reconnect_sync, recv_scene_art_stream,
+    send_scene_art_stream, CandidateBundle, CandidateKind, ClientControl, ControlChannel,
+    EndpointBindOptions, EventFrame, EventStreamSender, GuestAnswer, HostMetadata, HostOffer,
+    IncomingUniStream, LanGameAdvertisement, MdnsAdvertiser, MdnsBrowser, MdnsConfig,
     NarrativeFrame, NarrativeStreamSender, NatType, NetworkCandidate, NostrEvent, NostrHostRoom,
     NostrSignalingConfig, PeerIdentity, PeerPresence, PendingPartyIntent, QuicGuestEndpoint,
     QuicHostEndpoint, ReconnectPlan, RoomCode, SceneArtHeader, ServerControl, SyncKind,
-    TurnInputMode, NOSTR_SIGNALING_KIND, WIRE_PROTOCOL_VERSION,
+    TurnInputMode, DEFAULT_RELAY_URL, NOSTR_SIGNALING_KIND, WIRE_PROTOCOL_VERSION,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Mutex};
@@ -169,16 +169,17 @@ fn sample_fighter(id: &str, name: &str) -> CharacterSheet {
     .unwrap()
 }
 
-fn loopback_bundle(identity: &PeerIdentity, local_addr: SocketAddr) -> CandidateBundle {
+fn loopback_bundle(identity: &PeerIdentity, port: u16) -> CandidateBundle {
     CandidateBundle {
         peer_id: identity.peer_id().clone(),
         public_key: identity.public_key_bytes(),
         nat_type: NatType::OpenOrPortMapped,
         has_global_ipv6: false,
         candidates: vec![NetworkCandidate {
-            addr: local_addr,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
             kind: CandidateKind::LanV4,
         }],
+        relay_url: None,
     }
 }
 
@@ -191,15 +192,15 @@ async fn nostr_ephemeral_signaling_encrypts_payloads_completes_quic_and_closes_r
     let host_id = PeerIdentity::generate();
     let guest_id = PeerIdentity::generate();
 
-    let host_ep = QuicHostEndpoint::bind("127.0.0.1:0".parse().unwrap(), host_id.clone())
+    let host_ep = QuicHostEndpoint::bind(host_id.clone(), EndpointBindOptions::offline_local())
         .await
         .unwrap();
-    let guest_ep = QuicGuestEndpoint::bind("127.0.0.1:0".parse().unwrap(), guest_id.clone())
+    let guest_ep = QuicGuestEndpoint::bind(guest_id.clone(), EndpointBindOptions::offline_local())
         .await
         .unwrap();
 
-    let host_bundle = loopback_bundle(&host_id, host_ep.local_addr());
-    let guest_bundle = loopback_bundle(&guest_id, guest_ep.local_addr());
+    let host_bundle = loopback_bundle(&host_id, host_ep.local_addr().port());
+    let guest_bundle = loopback_bundle(&guest_id, guest_ep.local_addr().port());
 
     let offer = HostOffer::new_for_room_code(
         host_bundle.clone(),
@@ -277,50 +278,21 @@ async fn nostr_ephemeral_signaling_encrypts_payloads_completes_quic_and_closes_r
     assert_eq!(relay1.active_connections.load(Ordering::SeqCst), 0);
     assert_eq!(relay2.active_connections.load(Ordering::SeqCst), 0);
 
-    // Complete direct zero-relay UDP hole punch + mutual Ed25519 QUIC handshake!
-    let mac_key = received_offer
-        .resolve_punch_mac_key(Some(&room_code.derive_keys()))
-        .unwrap();
+    // Complete direct iroh QUIC handshake using the exchanged EndpointAddr!
     host_ep.authorize_guest(received_answer.guest_bundle.public_key);
-
-    let host_demux = host_ep.demux_handle();
-    let guest_demux = guest_ep.demux_handle();
-    let punch_cfg = HolePunchConfig::default();
-
-    let (host_punch, guest_punch) = tokio::join!(
-        punch_to_peer(
-            &host_demux,
-            host_id.peer_id(),
-            &NatType::OpenOrPortMapped,
-            &received_answer.guest_bundle,
-            received_offer.offer_id,
-            &mac_key,
-            &punch_cfg,
-        ),
-        punch_to_peer(
-            &guest_demux,
-            guest_id.peer_id(),
-            &NatType::OpenOrPortMapped,
-            &received_offer.host_bundle,
-            received_offer.offer_id,
-            &mac_key,
-            &punch_cfg,
-        ),
-    );
-    let guest_ok = guest_punch.unwrap();
-    host_punch.unwrap();
+    let host_endpoint_addr = received_offer.host_bundle.to_iroh_endpoint_addr().unwrap();
 
     let (accepted, connected) = tokio::join!(
         host_ep.accept(),
-        guest_ep.connect_pinned(guest_ok.remote_addr, received_offer.host_bundle.public_key),
+        guest_ep.connect_addr(host_endpoint_addr),
     );
     let host_conn = accepted.unwrap().unwrap();
     let guest_conn = connected.unwrap();
     assert_eq!(host_conn.peer_id, *guest_id.peer_id());
     assert_eq!(guest_conn.peer_id, *host_id.peer_id());
 
-    host_ep.close(b"done");
-    guest_ep.close(b"done");
+    host_ep.close().await;
+    guest_ep.close().await;
 }
 
 #[tokio::test]
@@ -328,15 +300,15 @@ async fn offline_qr_tokens_drive_direct_p2p_quic_without_any_relay() {
     let host_id = PeerIdentity::generate();
     let guest_id = PeerIdentity::generate();
 
-    let host_ep = QuicHostEndpoint::bind("127.0.0.1:0".parse().unwrap(), host_id.clone())
+    let host_ep = QuicHostEndpoint::bind(host_id.clone(), EndpointBindOptions::offline_local())
         .await
         .unwrap();
-    let guest_ep = QuicGuestEndpoint::bind("127.0.0.1:0".parse().unwrap(), guest_id.clone())
+    let guest_ep = QuicGuestEndpoint::bind(guest_id.clone(), EndpointBindOptions::offline_local())
         .await
         .unwrap();
 
     let offer = HostOffer::new_for_offline(
-        loopback_bundle(&host_id, host_ep.local_addr()),
+        loopback_bundle(&host_id, host_ep.local_addr().port()),
         HostMetadata {
             campaign_title: "Offline Table".into(),
             host_display_name: "GM".into(),
@@ -351,50 +323,20 @@ async fn offline_qr_tokens_drive_direct_p2p_quic_without_any_relay() {
     let answer = GuestAnswer::new(
         decoded_offer.offer_id,
         "Sera",
-        loopback_bundle(&guest_id, guest_ep.local_addr()),
+        loopback_bundle(&guest_id, guest_ep.local_addr().port()),
     );
     let answer_token = encode_offline_answer(&answer).unwrap();
     let decoded_answer = decode_offline_answer(&answer_token).unwrap();
 
     host_ep.authorize_guest(decoded_answer.guest_bundle.public_key);
-    let mac_key = decoded_offer.resolve_punch_mac_key(None).unwrap();
+    let host_endpoint_addr = decoded_offer.host_bundle.to_iroh_endpoint_addr().unwrap();
 
-    let host_demux = host_ep.demux_handle();
-    let guest_demux = guest_ep.demux_handle();
-    let punch_cfg = HolePunchConfig::default();
-
-    let (hp, gp) = tokio::join!(
-        punch_to_peer(
-            &host_demux,
-            host_id.peer_id(),
-            &NatType::OpenOrPortMapped,
-            &decoded_answer.guest_bundle,
-            decoded_offer.offer_id,
-            &mac_key,
-            &punch_cfg,
-        ),
-        punch_to_peer(
-            &guest_demux,
-            guest_id.peer_id(),
-            &NatType::OpenOrPortMapped,
-            &decoded_offer.host_bundle,
-            decoded_offer.offer_id,
-            &mac_key,
-            &punch_cfg,
-        ),
-    );
-    hp.unwrap();
-    let gp = gp.unwrap();
-
-    let (a, c) = tokio::join!(
-        host_ep.accept(),
-        guest_ep.connect_pinned(gp.remote_addr, decoded_offer.host_bundle.public_key),
-    );
+    let (a, c) = tokio::join!(host_ep.accept(), guest_ep.connect_addr(host_endpoint_addr));
     assert_eq!(a.unwrap().unwrap().peer_id, *guest_id.peer_id());
     assert_eq!(c.unwrap().peer_id, *host_id.peer_id());
 
-    host_ep.close(b"done");
-    guest_ep.close(b"done");
+    host_ep.close().await;
+    guest_ep.close().await;
 }
 
 #[tokio::test]
@@ -411,6 +353,7 @@ async fn lan_mdns_advertiser_and_browser_discover_host_over_loopback() {
         port: 49333,
         addrs: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77))],
         room_code_required: true,
+        relay_url: Some(DEFAULT_RELAY_URL.to_string()),
     };
 
     // Unicast loopback config avoids OS port 5353 / multicast firewall flakiness in CI.
@@ -452,13 +395,14 @@ async fn multiplexed_quic_wire_protocol_streams_all_channels_and_reconnects_from
     let host_id = PeerIdentity::generate();
     let guest_id = PeerIdentity::generate();
 
-    let host_ep = QuicHostEndpoint::bind("127.0.0.1:0".parse().unwrap(), host_id.clone())
+    let host_ep = QuicHostEndpoint::bind(host_id.clone(), EndpointBindOptions::offline_local())
         .await
         .unwrap();
-    let guest_ep = QuicGuestEndpoint::bind("127.0.0.1:0".parse().unwrap(), guest_id.clone())
+    let guest_ep = QuicGuestEndpoint::bind(guest_id.clone(), EndpointBindOptions::offline_local())
         .await
         .unwrap();
     host_ep.authorize_guest(guest_id.public_key_bytes());
+    let host_loopback = SocketAddr::from(([127, 0, 0, 1], host_ep.local_addr().port()));
 
     // Build an authoritative campaign store with initial state + turn 1 events.
     let mut store = CampaignStore::open_in_memory().unwrap();
@@ -480,7 +424,7 @@ async fn multiplexed_quic_wire_protocol_streams_all_channels_and_reconnects_from
     // First connection: JoinTable + Snapshot + Narrative + 200 KiB SceneArt concurrently!
     let (h_conn_res, g_conn_res) = tokio::join!(
         host_ep.accept(),
-        guest_ep.connect_pinned(host_ep.local_addr(), host_id.public_key_bytes()),
+        guest_ep.connect_pinned(host_loopback, host_id.public_key_bytes(), None),
     );
     let host_conn = h_conn_res.unwrap().unwrap().connection;
     let guest_conn = g_conn_res.unwrap().connection;
@@ -734,7 +678,7 @@ async fn multiplexed_quic_wire_protocol_streams_all_channels_and_reconnects_from
 
     let (h2_res, g2_res) = tokio::join!(
         host_ep.accept(),
-        guest_ep.connect_pinned(host_ep.local_addr(), host_id.public_key_bytes()),
+        guest_ep.connect_pinned(host_loopback, host_id.public_key_bytes(), None),
     );
     let host_conn2 = h2_res.unwrap().unwrap().connection;
     let guest_conn2 = g2_res.unwrap().connection;
@@ -809,6 +753,6 @@ async fn multiplexed_quic_wire_protocol_streams_all_channels_and_reconnects_from
     assert_eq!(delta_events[1].seq, 3);
 
     host_reconn_task.await.unwrap();
-    host_ep.close(b"done");
-    guest_ep.close(b"done");
+    host_ep.close().await;
+    guest_ep.close().await;
 }

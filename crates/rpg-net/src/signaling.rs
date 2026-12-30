@@ -74,14 +74,9 @@ impl HostOffer {
         }
     }
 
-    /// Builds a fresh `HostOffer` for offline copy-paste / QR exchange (`FF1-OFFER:...`),
-    /// embedding a fresh random 256-bit `FFP1` hole-punch MAC key inside the token.
+    /// Builds a fresh `HostOffer` for offline copy-paste / QR exchange (`FF1-OFFER:...`).
     pub fn new_for_offline(host_bundle: CandidateBundle, metadata: HostMetadata) -> Self {
-        let mut offer = Self::new_for_room_code(host_bundle, metadata);
-        let mut mac_key = [0u8; 32];
-        OsRng.fill_bytes(&mut mac_key);
-        offer.offline_punch_mac_key = Some(mac_key);
-        offer
+        Self::new_for_room_code(host_bundle, metadata)
     }
 
     /// Returns true if the offer has passed its expiration timestamp.
@@ -312,6 +307,7 @@ mod tests {
                     kind: CandidateKind::StunReflexive,
                 },
             ],
+            relay_url: Some(crate::relay::DEFAULT_RELAY_URL.to_string()),
         }
     }
 
@@ -339,7 +335,10 @@ mod tests {
         let wrapped = format!("  {}\n  {} ", &offer_token[..24], &offer_token[24..]);
         let decoded_offer = decode_offline_offer(&wrapped).unwrap();
         assert_eq!(decoded_offer, offer);
-        assert!(decoded_offer.resolve_punch_mac_key(None).is_ok());
+        assert_eq!(
+            decoded_offer.host_bundle.relay_url.as_deref(),
+            Some(crate::relay::DEFAULT_RELAY_URL)
+        );
 
         // Reject wrong prefix.
         assert!(decode_offline_answer(&offer_token).is_err());

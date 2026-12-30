@@ -2065,8 +2065,9 @@ mod tests {
         assert_eq!(id1.peer_id(), id2.peer_id());
         assert_eq!(id1.public_key_bytes(), id2.public_key_bytes());
 
-        // Settings validation accepts defaults and rejects invalid relay / party size / STUN.
+        // Settings validation accepts defaults and rejects invalid relay / party size.
         let mut mp = MultiplayerSettings::default();
+        assert_eq!(mp.relay_url, rpg_net::DEFAULT_RELAY_URL);
         assert!(mp.validate().is_ok());
 
         mp.max_party_size = 1;
@@ -2077,8 +2078,13 @@ mod tests {
         assert!(mp.validate().is_err());
         mp.nostr_relays = vec!["wss://relay.damus.io".into()];
 
-        mp.stun_servers = vec!["missing-port".into()];
+        mp.relay_url = "wss://not-an-http-relay".into();
         assert!(mp.validate().is_err());
+        mp.relay_url = "https://ffrelay.rustedkeyboard.com/".into();
+        assert!(mp.validate().is_ok());
+        // Empty relay_url is allowed for explicit LAN-only mode.
+        mp.relay_url = String::new();
+        assert!(mp.validate().is_ok());
 
         // MobilePlatformBridge::set_multicast_lock delegates cleanly.
         struct MulticastTrackingBridge {

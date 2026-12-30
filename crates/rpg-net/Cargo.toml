@@ -3,7 +3,7 @@ name = "rpg-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-relay direct P2P QUIC transport, NAT/firewall traversal, and signaling for Forge & Fable"
+description = "Iroh-based P2P QUIC transport with self-hosted relay fallback, signaling, and wire protocol for Forge & Fable"
 
 [dependencies]
 base64 = "0.22"
@@ -12,13 +12,10 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
 futures-util = "0.3"
 if-addrs = "0.13"
-igd-next = { version = "0.16", features = ["aio_tokio"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+iroh = "1.7"
 rand = "0.8"
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 ring = "0.17"
 rpg-core = { path = "../rpg-core" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

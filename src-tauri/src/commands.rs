@@ -2081,7 +2081,7 @@ pub async fn create_offline_join_answer(
 pub async fn accept_offline_guest_answer(
     state: State<'_, AppState>,
     answer_token: String,
-) -> Result<rpg_net::PunchSuccess, AppError> {
+) -> Result<crate::multiplayer::OfflineGuestAuthorized, AppError> {
     state
         .multiplayer
         .accept_offline_guest_answer(&answer_token)

@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iroh::{EndpointAddr, RelayUrl, TransportAddr};
 use rpg_core::Difficulty;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -11,7 +13,7 @@ use tokio::sync::{oneshot, watch, RwLock};
 use tokio::time::{interval, timeout};
 
 use crate::error::NetError;
-use crate::identity::PeerId;
+use crate::identity::{endpoint_id_from_public_key, PeerId};
 use crate::nat::{CandidateKind, NetworkCandidate};
 use crate::room_code::{decode_hex, encode_hex_lower};
 use crate::signaling::now_epoch_secs;
@@ -72,6 +74,8 @@ pub struct LanGameAdvertisement {
     pub port: u16,
     pub addrs: Vec<IpAddr>,
     pub room_code_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 impl LanGameAdvertisement {
@@ -100,6 +104,8 @@ pub struct LanDiscoveredHost {
     pub port: u16,
     pub addrs: Vec<IpAddr>,
     pub room_code_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     pub ttl_secs: u32,
     pub last_seen_epoch_s: u64,
 }
@@ -120,6 +126,26 @@ impl LanDiscoveredHost {
                 }
             })
             .collect()
+    }
+
+    /// Converts this discovered LAN host into an `iroh::EndpointAddr` combining LAN IPs
+    /// and any advertised self-hosted `relay_url`.
+    pub fn to_iroh_endpoint_addr(&self) -> Result<EndpointAddr, NetError> {
+        let host_id = endpoint_id_from_public_key(&self.host_public_key)?;
+        let mut addrs: Vec<TransportAddr> = self
+            .addrs
+            .iter()
+            .map(|ip| TransportAddr::Ip(SocketAddr::new(*ip, self.port)))
+            .collect();
+        if let Some(ref raw_relay) = self.relay_url {
+            let trimmed = raw_relay.trim();
+            if !trimmed.is_empty() {
+                if let Ok(url) = RelayUrl::from_str(trimmed) {
+                    addrs.push(TransportAddr::Relay(url));
+                }
+            }
+        }
+        Ok(EndpointAddr::from_parts(host_id, addrs))
     }
 }
 
@@ -442,7 +468,7 @@ pub fn encode_mdns_response(ad: &LanGameAdvertisement, ttl_secs: u32) -> Result<
             Difficulty::Heroic => "heroic",
             Difficulty::Ironman => "ironman",
         };
-        let entries = [
+        let mut entries = vec![
             "v=1".to_string(),
             format!("pid={}", ad.host_peer_id.as_str()),
             format!("pk={}", encode_hex_lower(&ad.host_public_key)),
@@ -452,6 +478,12 @@ pub fn encode_mdns_response(ad: &LanGameAdvertisement, ttl_secs: u32) -> Result<
             format!("party={}/{}", ad.party_count, ad.max_party_size),
             format!("locked={}", if ad.room_code_required { 1 } else { 0 }),
         ];
+        if let Some(ref relay) = ad.relay_url {
+            let trimmed = relay.trim();
+            if !trimmed.is_empty() {
+                entries.push(format!("relay={}", truncate_txt_val(trimmed, 128)));
+            }
+        }
         let mut rdata = Vec::new();
         for entry in entries {
             let bytes = entry.as_bytes();
@@ -692,6 +724,10 @@ pub fn decode_mdns_response(pkt: &[u8]) -> Result<Option<(LanDiscoveredHost, boo
             port,
             addrs,
             room_code_required,
+            relay_url: txt_map
+                .get("relay")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             ttl_secs: effective_ttl,
             last_seen_epoch_s: now_epoch_secs(),
         },
@@ -806,6 +842,7 @@ mod tests {
             port: 49200,
             addrs: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))],
             room_code_required: true,
+            relay_url: Some(crate::relay::DEFAULT_RELAY_URL.to_string()),
         };
 
         let response = encode_mdns_response(&ad, 120).unwrap();
@@ -823,6 +860,12 @@ mod tests {
         assert_eq!(decoded.port, 49200);
         assert_eq!(decoded.addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))]);
         assert!(decoded.room_code_required);
+        assert_eq!(
+            decoded.relay_url.as_deref(),
+            Some(crate::relay::DEFAULT_RELAY_URL)
+        );
+        let iroh_addr = decoded.to_iroh_endpoint_addr().unwrap();
+        assert_eq!(iroh_addr.id, id.to_iroh_endpoint_id());
 
         // Goodbye packet sets TTL=0.
         let goodbye = encode_mdns_response(&ad, 0).unwrap();

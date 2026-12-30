@@ -611,10 +611,9 @@ export interface MultiplayerSettings {
   display_name: string;
   max_party_size: number;
   enable_lan_mdns: boolean;
-  enable_upnp_nat_pmp: boolean;
   enable_nostr_signaling: boolean;
   nostr_relays: string[];
-  stun_servers: string[];
+  relay_url: string;
   auto_sync_scene_art: boolean;
 }
 
@@ -1275,13 +1274,14 @@ export interface NatDiagnosticReport {
   external_addr: string | null;
   stun_observations: string[];
   candidates: NetworkCandidate[];
+  relay_url?: string | null;
+  relay_connected?: boolean;
 }
 
-export interface PunchSuccess {
-  remote_addr: string;
-  path_kind: CandidateKind;
-  elapsed_ms: number;
-  probes_sent: number;
+export interface OfflineGuestAuthorized {
+  guest_peer_id: string;
+  guest_display_name: string;
+  relay_url: string | null;
 }
 
 export interface LanDiscoveredHost {
@@ -1296,6 +1296,7 @@ export interface LanDiscoveredHost {
   port: number;
   addrs: string[];
   room_code_required: boolean;
+  relay_url?: string | null;
   ttl_secs: number;
   last_seen_epoch_s: number;
 }
@@ -1361,6 +1362,7 @@ export interface MultiplayerStatusSnapshot {
   pending_intents: PendingPartyIntent[];
   party_chat: PartyChatMessage[];
   nat_report: NatDiagnosticReport | null;
+  relay_url: string | null;
   connected_nostr_relays: string[];
   lan_advertising: boolean;
 }

@@ -1,34 +1,29 @@
-//! Zero-relay direct P2P QUIC transport, NAT/firewall traversal, zero-server signaling,
+//! Iroh-based P2P QUIC transport with self-hosted relay fallback, signaling,
 //! and multiplexed wire protocol for Forge & Fable.
 
-pub mod demux_socket;
 pub mod error;
 pub mod identity;
 pub mod mdns;
 pub mod nat;
 pub mod nostr;
 pub mod protocol;
-pub mod punch;
+pub mod relay;
 pub mod room_code;
 pub mod signaling;
 pub mod transport;
 
-pub use demux_socket::{classify_datagram, DatagramKind, DemuxHandle, DemuxUdpSocket};
-pub use error::{NatFailureReport, NetError};
-pub use identity::{
-    extract_ed25519_public_key, PeerAllowList, PeerId, PeerIdentity, PinnedEd25519ClientVerifier,
-    PinnedEd25519ServerVerifier,
-};
+pub use error::NetError;
+pub use identity::{endpoint_id_from_public_key, PeerAllowList, PeerId, PeerIdentity};
+pub use iroh::endpoint::Connection as QuicConnection;
+pub use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr};
 pub use mdns::{
     decode_mdns_response, encode_mdns_query, encode_mdns_response, is_forge_service_query,
     LanDiscoveredHost, LanGameAdvertisement, MdnsAdvertiser, MdnsBrowser, MdnsConfig,
     MDNS_MULTICAST_V4, MDNS_PORT, MDNS_SERVICE_TYPE,
 };
 pub use nat::{
-    build_stun_binding_request, build_stun_binding_response, classify_nat,
-    discover_local_candidates, discover_nat_and_candidates, parse_stun_binding_response,
-    probe_stun_server, CandidateBundle, CandidateKind, NatDiagnosticReport, NatDiscoveryConfig,
-    NatType, NetworkCandidate, PortMappingKind, PortMappingLease, DEFAULT_STUN_SERVERS,
+    build_iroh_diagnostic_report, discover_local_candidates, is_public_ip, CandidateBundle,
+    CandidateKind, NatDiagnosticReport, NatType, NetworkCandidate, PortMappingKind,
 };
 pub use nostr::{
     build_encrypted_nostr_event, nostr_join_room, parse_encrypted_nostr_event, NostrEvent,
@@ -44,9 +39,10 @@ pub use protocol::{
     SyncKind, TurnInputMode, MAX_CONTROL_FRAME_BYTES, MAX_EVENT_FRAME_BYTES,
     MAX_NARRATIVE_FRAME_BYTES, MAX_SCENE_ART_BYTES, SCENE_ART_CHUNK_BYTES, WIRE_PROTOCOL_VERSION,
 };
-pub use punch::{
-    build_nat_failure_recommendation, punch_to_peer, HolePunchConfig, PunchPacket, PunchPacketKind,
-    PunchSuccess, PUNCH_PACKET_LEN,
+pub use relay::{
+    build_relay_config, build_relay_map, build_relay_mode, resolve_effective_relay_url,
+    resolve_relay_auth_token, validate_relay_url, IrohRelaySettings, DEFAULT_RELAY_URL,
+    RELAY_AUTH_TOKEN_ENV_VAR, RELAY_URL_ENV_VAR, RELAY_URL_FALLBACK_ENV_VAR,
 };
 pub use room_code::{RoomCode, RoomKeys, ROOM_CODE_PREFIX};
 pub use signaling::{
@@ -55,8 +51,8 @@ pub use signaling::{
     MAX_OFFLINE_TOKEN_DECOMPRESSED_BYTES, OFFLINE_ANSWER_PREFIX, OFFLINE_OFFER_PREFIX,
     SIGNALING_PROTOCOL_VERSION,
 };
-pub use quinn::Connection as QuicConnection;
 pub use transport::{
-    QuicGuestEndpoint, QuicHostEndpoint, VerifiedPeerConnection, FORGE_P2P_ALPN, MAX_IDLE_TIMEOUT,
-    NAT_KEEPALIVE_INTERVAL,
+    inspect_connection_path, ConnectionPathSummary, EndpointBindOptions, QuicGuestEndpoint,
+    QuicHostEndpoint, VerifiedPeerConnection, DEFAULT_ONLINE_TIMEOUT, FORGE_P2P_ALPN,
+    MAX_IDLE_TIMEOUT, NAT_KEEPALIVE_INTERVAL,
 };

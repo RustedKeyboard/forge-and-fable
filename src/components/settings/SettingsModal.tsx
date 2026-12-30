@@ -39,11 +39,7 @@ const DEFAULT_NOSTR_RELAYS = [
   'wss://relay.primal.net',
 ];
 
-const DEFAULT_STUN_SERVERS = [
-  'stun.l.google.com:19302',
-  'stun.cloudflare.com:3478',
-  'stun1.l.google.com:19302',
-];
+const DEFAULT_IROH_RELAY_URL = 'https://ffrelay.rustedkeyboard.com/';
 
 interface SettingsModalProps {
   activeCampaign: CampaignState | null;
@@ -109,9 +105,8 @@ export function SettingsModal({
   const [artCacheStats, setArtCacheStats] = useState<SceneArtCacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
 
-  // Multiplayer settings + NAT test state
+  // Multiplayer settings + NAT/relay test state
   const [nostrRelaysText, setNostrRelaysText] = useState('');
-  const [stunServersText, setStunServersText] = useState('');
   const [natReport, setNatReport] = useState<NatDiagnosticReport | null>(null);
   const [natTesting, setNatTesting] = useState(false);
 
@@ -139,7 +134,6 @@ export function SettingsModal({
         setDraft(res.settings);
         setArtCacheStats(stats);
         setNostrRelaysText(res.settings.multiplayer.nostr_relays.join('\n'));
-        setStunServersText(res.settings.multiplayer.stun_servers.join('\n'));
         setNatReport(mpStatus?.nat_report ?? null);
         setInputPrice(
           res.settings.pricing ? String(res.settings.pricing.input_usd_per_million) : '',
@@ -180,23 +174,18 @@ export function SettingsModal({
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const stunServers = stunServersText
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
       const updated = await api.updateAppSettings({
         ...draft,
         pricing,
         multiplayer: {
           ...draft.multiplayer,
           nostr_relays: nostrRelays,
-          stun_servers: stunServers,
+          relay_url: draft.multiplayer.relay_url.trim(),
         },
       });
       setView(updated);
       setDraft(updated.settings);
       setNostrRelaysText(updated.settings.multiplayer.nostr_relays.join('\n'));
-      setStunServersText(updated.settings.multiplayer.stun_servers.join('\n'));
       onSettingsUpdated(updated);
       setStatus('Settings saved securely.');
     } catch (err) {
@@ -1079,7 +1068,7 @@ export function SettingsModal({
 
                     <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/70 p-3.5 space-y-2.5">
                       <div className="font-semibold text-parchment-100">
-                        Zero-Relay Transport &amp; Signaling Options
+                        P2P QUIC Transport &amp; Signaling Options
                       </div>
                       <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
                         <input
@@ -1097,23 +1086,6 @@ export function SettingsModal({
                           className="accent-amber-500"
                         />
                         Enable LAN mDNS Discovery (`_forgefable._udp.local.`)
-                      </label>
-                      <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={draft.multiplayer.enable_upnp_nat_pmp}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              multiplayer: {
-                                ...draft.multiplayer,
-                                enable_upnp_nat_pmp: e.target.checked,
-                              },
-                            })
-                          }
-                          className="accent-amber-500"
-                        />
-                        Enable Automatic Router Port Mapping (UPnP IGD / NAT-PMP)
                       </label>
                       <label className="flex items-center gap-2 text-parchment-200 cursor-pointer">
                         <input
@@ -1152,6 +1124,51 @@ export function SettingsModal({
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <label className="text-parchment-400">
+                            Self-Hosted Iroh Relay URL (`https://`)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                multiplayer: {
+                                  ...draft.multiplayer,
+                                  relay_url: DEFAULT_IROH_RELAY_URL,
+                                },
+                              })
+                            }
+                            className="text-[10px] text-amber-300 hover:underline"
+                          >
+                            Reset default
+                          </button>
+                        </div>
+                        <input
+                          type="url"
+                          value={draft.multiplayer.relay_url}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              multiplayer: {
+                                ...draft.multiplayer,
+                                relay_url: e.target.value,
+                              },
+                            })
+                          }
+                          placeholder={DEFAULT_IROH_RELAY_URL}
+                          className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-2 font-mono text-[11px] text-parchment-100 focus:border-amber-500 focus:outline-none"
+                        />
+                        <p className="text-[10px] leading-relaxed text-parchment-400">
+                          Routes all relay and QUIC Address Discovery (`7842/udp`) traffic through
+                          our self-hosted relay and automatically upgrades to direct P2P when
+                          possible. Leave blank for LAN-only mode, or set{' '}
+                          <span className="font-mono text-parchment-300">FORGE_FABLE_RELAY_URL</span>{' '}
+                          in the environment to override.
+                        </p>
+                      </div>
+
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <label className="text-parchment-400">
@@ -1169,27 +1186,6 @@ export function SettingsModal({
                           rows={4}
                           value={nostrRelaysText}
                           onChange={(e) => setNostrRelaysText(e.target.value)}
-                          className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 p-2 font-mono text-[11px] text-parchment-100"
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <label className="text-parchment-400">
-                            Stateless STUN Servers (`host:port`, one per line)
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() => setStunServersText(DEFAULT_STUN_SERVERS.join('\n'))}
-                            className="text-[10px] text-amber-300 hover:underline"
-                          >
-                            Reset defaults
-                          </button>
-                        </div>
-                        <textarea
-                          rows={4}
-                          value={stunServersText}
-                          onChange={(e) => setStunServersText(e.target.value)}
                           className="w-full rounded-lg border border-obsidian-700 bg-obsidian-950 p-2 font-mono text-[11px] text-parchment-100"
                         />
                       </div>

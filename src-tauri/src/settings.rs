@@ -180,17 +180,18 @@ impl AudioSettings {
     }
 }
 
-/// Persisted zero-relay P2P multiplayer preferences.
+/// Persisted P2P multiplayer preferences (`iroh` QUIC + self-hosted relay fallback).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MultiplayerSettings {
     pub display_name: String,
     pub max_party_size: u8,
     pub enable_lan_mdns: bool,
-    pub enable_upnp_nat_pmp: bool,
     pub enable_nostr_signaling: bool,
     pub nostr_relays: Vec<String>,
-    pub stun_servers: Vec<String>,
+    /// Self-hosted `iroh-relay` URL (default: `https://ffrelay.rustedkeyboard.com/`).
+    /// Empty string disables relay usage (LAN-only). Overridable via `FORGE_FABLE_RELAY_URL`.
+    pub relay_url: String,
     pub auto_sync_scene_art: bool,
 }
 
@@ -200,22 +201,24 @@ impl Default for MultiplayerSettings {
             display_name: "Adventurer".to_string(),
             max_party_size: 4,
             enable_lan_mdns: true,
-            enable_upnp_nat_pmp: true,
             enable_nostr_signaling: true,
             nostr_relays: rpg_net::DEFAULT_NOSTR_RELAYS
                 .iter()
                 .map(|r| (*r).to_string())
                 .collect(),
-            stun_servers: rpg_net::DEFAULT_STUN_SERVERS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            relay_url: rpg_net::DEFAULT_RELAY_URL.to_string(),
             auto_sync_scene_art: true,
         }
     }
 }
 
 impl MultiplayerSettings {
+    /// Resolves effective `iroh` relay settings, honoring `FORGE_FABLE_RELAY_URL` /
+    /// `IROH_RELAY_URL` / `FORGE_FABLE_RELAY_AUTH_TOKEN` environment overrides.
+    pub fn effective_relay_settings(&self) -> rpg_net::IrohRelaySettings {
+        rpg_net::IrohRelaySettings::resolve(Some(&self.relay_url), None)
+    }
+
     pub fn validate(&self) -> Result<(), AppError> {
         let name = self.display_name.trim();
         if name.is_empty() || name.chars().count() > 48 {
@@ -236,13 +239,10 @@ impl MultiplayerSettings {
                 )));
             }
         }
-        for stun in &self.stun_servers {
-            let trimmed = stun.trim();
-            if trimmed.is_empty() || !trimmed.contains(':') {
-                return Err(AppError::Config(format!(
-                    "multiplayer STUN server '{trimmed}' must be in host:port format"
-                )));
-            }
+        let relay_trimmed = self.relay_url.trim();
+        if !relay_trimmed.is_empty() {
+            rpg_net::validate_relay_url(relay_trimmed)
+                .map_err(|e| AppError::Config(e.to_string()))?;
         }
         Ok(())
     }
