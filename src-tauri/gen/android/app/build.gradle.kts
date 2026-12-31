@@ -32,6 +32,11 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
     signingConfigs {
         if (keystoreProperties.containsKey("storeFile")) {
             create("release") {
@@ -62,12 +67,12 @@ android {
                 signingConfigs.getByName("debug")
             }
             optimization {
-               enable = true
+                enable = true
             }
             proguardFiles(
                 *fileTree(".") {
-                  include("**/*.pro")
-                  exclude("build/**")
+                    include("**/*.pro")
+                    exclude("build/**")
                 }.files.toTypedArray()
             )
         }
