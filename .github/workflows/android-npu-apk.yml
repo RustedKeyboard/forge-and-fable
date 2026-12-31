@@ -290,8 +290,8 @@ jobs:
               unzip -p "$APK_PATH" "lib/arm64-v8a/libggml-htp-${arch}.so" > "${TMP_VERIFY}/libggml-htp-${arch}.so"
               MACHINE=$(readelf -h "${TMP_VERIFY}/libggml-htp-${arch}.so" | grep 'Machine:')
               echo "  libggml-htp-${arch}.so -> ${MACHINE}"
-              echo "$MACHINE" | grep -qi 'Hexagon' || {
-                echo "ERROR: libggml-htp-${arch}.so is not a valid Qualcomm Hexagon ELF!" >&2
+              echo "$MACHINE" | grep -Eqi 'Hexagon|QUALCOMM DSP6' || {
+                echo "ERROR: libggml-htp-${arch}.so is not a valid Qualcomm Hexagon/DSP6 ELF!" >&2
                 exit 1
               }
             done
