@@ -261,11 +261,14 @@ try {
     # Tauri invokes Gradle to package the APK.
     if ($Hexagon) {
         Write-Host "Pre-building rpg-llm for aarch64-linux-android to generate Hexagon HTP skels..." -ForegroundColor Cyan
-        $preArgs = @("build", "-p", "rpg-llm", "--target", "aarch64-linux-android")
-        if (-not $DebugBuild) { $preArgs += "--release" }
-        if ($cargoFeatures.Count -gt 0) {
-            $preArgs += @("--features", ($cargoFeatures -join ","))
+        $preFeatures = New-Object System.Collections.Generic.List[string]
+        $preFeatures.Add("local-llama")
+        $preFeatures.Add("android-static-stdcxx")
+        foreach ($f in $cargoFeatures) {
+            if (-not $preFeatures.Contains($f)) { $preFeatures.Add($f) }
         }
+        $preArgs = @("build", "-p", "rpg-llm", "--target", "aarch64-linux-android", "--features", ($preFeatures -join ","))
+        if (-not $DebugBuild) { $preArgs += "--release" }
         & cargo @preArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Pre-build of rpg-llm with GGML_HEXAGON=ON failed."

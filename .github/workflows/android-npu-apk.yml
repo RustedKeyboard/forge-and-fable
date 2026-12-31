@@ -216,7 +216,7 @@ jobs:
           fi
 
           echo "Pre-building rpg-llm (GGML_HEXAGON=ON, profile=${PROFILE_DIR})..."
-          cargo build -p rpg-llm --target aarch64-linux-android ${CARGO_FLAGS}
+          cargo build -p rpg-llm --target aarch64-linux-android --features local-llama,android-static-stdcxx ${CARGO_FLAGS}
 
           JNILIBS_DIR="src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$JNILIBS_DIR"
