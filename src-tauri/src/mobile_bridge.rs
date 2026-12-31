@@ -14,16 +14,25 @@ pub const ANDROID_PLUGIN_CLASS: &str = "ForgeFableMobilePlugin";
 
 /// Hardware telemetry returned by the native Android/iOS plugin when available.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct NativeHardwareSnapshot {
     pub total_ram_mb: Option<u64>,
     pub available_ram_mb: Option<u64>,
     pub free_disk_mb: Option<u64>,
     pub total_disk_mb: Option<u64>,
     pub soc_name: Option<String>,
+    pub soc_manufacturer: Option<String>,
+    pub soc_model: Option<String>,
     pub accelerator: Option<String>,
     pub os_version: Option<String>,
     pub low_memory_device: Option<bool>,
+    pub npu_detected: Option<bool>,
+    pub npu_name: Option<String>,
+    pub has_vulkan: Option<bool>,
+    pub has_hexagon_rpc: Option<bool>,
+    pub has_hexagon_skels: Option<bool>,
+    pub hexagon_adsp_path_configured: Option<bool>,
+    pub native_library_dir: Option<String>,
 }
 
 /// Download lifecycle notification sent across the native mobile plugin boundary

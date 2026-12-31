@@ -9,7 +9,10 @@ pub mod mobile_npu;
 pub use openai_compat::{OpenAiCompatible, OpenAiCompatibleConfig};
 
 #[cfg(feature = "local-llama")]
-pub use local_llama::{clear_cached_local_model, LocalLlamaCpp, LocalLlamaCppConfig};
+pub use local_llama::{
+    clear_cached_local_model, last_active_local_backend, probe_local_llama_runtime, LocalLlamaCpp,
+    LocalLlamaCppConfig, DEFAULT_AUTO_OFFLOAD_LAYERS,
+};
 
 #[cfg(feature = "mobile-npu")]
 pub use mobile_npu::{MobileNpuBridge, MobileNpuConfig};

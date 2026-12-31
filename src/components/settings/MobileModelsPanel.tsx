@@ -13,9 +13,11 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import type {
   HardwareRecommendationReport,
+  LocalRuntimeDiagnostics,
   ModelDownloadEvent,
   PublicSettingsView,
   RecommendedModelEntry,
@@ -66,6 +68,7 @@ export function MobileModelsPanel({
   onErrorMessage,
 }: MobileModelsPanelProps) {
   const [report, setReport] = useState<HardwareRecommendationReport | null>(null);
+  const [diagnostics, setDiagnostics] = useState<LocalRuntimeDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [ramOverride, setRamOverride] = useState<string>('auto');
   const [showAllTiers, setShowAllTiers] = useState(false);
@@ -77,8 +80,12 @@ export function MobileModelsPanel({
       setLoading(true);
       try {
         const ramGb = overrideSelection === 'auto' ? null : Number(overrideSelection);
-        const res = await api.getHardwareProfileAndModels(ramGb);
+        const [res, diag] = await Promise.all([
+          api.getHardwareProfileAndModels(ramGb),
+          api.getLocalRuntimeDiagnostics().catch(() => null),
+        ]);
         setReport(res);
+        setDiagnostics(diag);
       } catch (err) {
         onErrorMessage(formatError(err));
       } finally {
@@ -355,6 +362,186 @@ export function MobileModelsPanel({
           </div>
         )}
       </div>
+
+      {/* Live NPU & Inference Backend Verification */}
+      {(() => {
+        const probe = diagnostics?.hardware.runtime_probe ?? hardware.runtime_probe;
+        const active = probe.active_backend;
+        const isUsingNpu = diagnostics ? diagnostics.is_using_npu : Boolean(active?.is_using_npu);
+        const isUsingGpu = diagnostics ? diagnostics.is_using_gpu : Boolean(active?.is_using_gpu);
+        const isNpuReady = diagnostics ? diagnostics.is_npu_runtime_ready : hardware.npu_runtime_ready;
+        const isNpuDetected = diagnostics ? diagnostics.is_npu_hardware_detected : hardware.npu_detected;
+        const showAndroidHexagon =
+          hardware.platform === 'android' ||
+          hardware.has_hexagon_rpc ||
+          hardware.has_hexagon_skels ||
+          hardware.hexagon_adsp_path_configured;
+
+        let badgeLabel = 'CPU Runtime';
+        let badgeClasses = 'border-obsidian-600 bg-obsidian-800 text-parchment-200';
+        if (isUsingNpu) {
+          badgeLabel = 'NPU Active';
+          badgeClasses = 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
+        } else if (isNpuReady) {
+          badgeLabel = 'NPU Runtime Ready';
+          badgeClasses = 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200';
+        } else if (isUsingGpu) {
+          badgeLabel = 'GPU Offload Active';
+          badgeClasses = 'border-sky-500/50 bg-sky-500/15 text-sky-300';
+        } else if (probe.gpu_available) {
+          badgeLabel = 'GPU Offload Ready';
+          badgeClasses = 'border-sky-500/40 bg-sky-500/10 text-sky-200';
+        } else if (isNpuDetected) {
+          badgeLabel = 'CPU Only — NPU Not Active';
+          badgeClasses = 'border-amber-500/50 bg-amber-500/15 text-amber-200';
+        }
+
+        return (
+          <div className="rounded-xl border border-obsidian-700 bg-obsidian-950/80 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 font-semibold text-parchment-100">
+                <Zap className="h-4 w-4 text-amber-400" />
+                <span>NPU &amp; Inference Backend Verification</span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${badgeClasses}`}
+                >
+                  {badgeLabel}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadProfile(ramOverride)}
+                className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-900 px-2 py-1 text-[11px] text-parchment-300 hover:border-amber-500/40 hover:text-amber-200"
+              >
+                <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                Verify Runtime
+              </button>
+            </div>
+
+            <p className="text-[11px] text-parchment-200 leading-relaxed">
+              {diagnostics?.summary ?? probe.diagnostic_note}
+            </p>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="rounded-lg border border-obsidian-800 bg-obsidian-900/70 p-2">
+                <div className="text-[10px] uppercase tracking-wider text-parchment-400">
+                  Hardware NPU
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] font-semibold text-parchment-100 truncate">
+                  {hardware.npu_vendor_or_name ?? (isNpuDetected ? 'Detected' : 'None detected')}
+                </div>
+                <div className="mt-0.5 text-[10px] text-parchment-400">
+                  {isNpuReady
+                    ? 'Compiled backend sees NPU'
+                    : isNpuDetected
+                      ? 'Hardware present · not wired to ggml'
+                      : 'CPU / GPU device'}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-obsidian-800 bg-obsidian-900/70 p-2">
+                <div className="text-[10px] uppercase tracking-wider text-parchment-400">
+                  Active / Target Backend
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] font-semibold text-parchment-100 truncate">
+                  {hardware.active_inference_backend}
+                </div>
+                <div className="mt-0.5 text-[10px] text-parchment-400">
+                  Pref: {(diagnostics?.configured_preference ?? 'auto').toUpperCase()} · Layers:{' '}
+                  {diagnostics?.configured_gpu_layers !== null &&
+                  diagnostics?.configured_gpu_layers !== undefined
+                    ? diagnostics.configured_gpu_layers
+                    : 'Auto'}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-obsidian-800 bg-obsidian-900/70 p-2">
+                <div className="text-[10px] uppercase tracking-wider text-parchment-400">
+                  Last Loaded Model
+                </div>
+                <div
+                  className="mt-0.5 font-mono text-[11px] font-semibold text-parchment-100 truncate"
+                  title={active?.device_name ?? 'No local model loaded yet'}
+                >
+                  {active ? `${active.device_name} (${active.offloaded_layers}L)` : 'Not loaded yet'}
+                </div>
+                <div className="mt-0.5 text-[10px] text-parchment-400 truncate">
+                  {active ? `${active.backend} · ${active.model_name}` : 'Run a local turn to verify'}
+                </div>
+              </div>
+            </div>
+
+            {showAndroidHexagon && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="text-parchment-400 font-semibold uppercase tracking-wider mr-1">
+                  Snapdragon Hexagon:
+                </span>
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono ${
+                    hardware.has_hexagon_rpc
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  }`}
+                >
+                  libcdsprpc.so: {hardware.has_hexagon_rpc ? 'OK' : 'Missing'}
+                </span>
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono ${
+                    hardware.has_hexagon_skels
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  }`}
+                >
+                  HTP Skels: {hardware.has_hexagon_skels ? 'Bundled' : 'Not Bundled'}
+                </span>
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono ${
+                    hardware.hexagon_adsp_path_configured
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  }`}
+                >
+                  ADSP_LIBRARY_PATH: {hardware.hexagon_adsp_path_configured ? 'Set' : 'Unset'}
+                </span>
+              </div>
+            )}
+
+            {probe.devices.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] uppercase tracking-wider text-parchment-400">
+                  Enumerated ggml Runtime Devices ({probe.devices.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {probe.devices.map((dev) => (
+                    <span
+                      key={`${dev.index}-${dev.name}`}
+                      className="rounded border border-obsidian-700 bg-obsidian-900 px-2 py-0.5 font-mono text-[10px] text-parchment-200"
+                      title={dev.description}
+                    >
+                      [{dev.index}] {dev.name} · {dev.backend} ({dev.device_kind.toUpperCase()}
+                      {dev.memory_total_mb > 0 ? `, ${formatMb(dev.memory_total_mb)}` : ''})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {active?.fallback_reason && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400 mt-0.5" />
+                <span>Fallback note: {active.fallback_reason}</span>
+              </div>
+            )}
+
+            {diagnostics?.next_steps && (
+              <div className="rounded-lg border border-obsidian-700 bg-obsidian-900/75 p-2.5 text-[11px] text-parchment-300 leading-relaxed">
+                <strong className="text-amber-300">How to enable NPU / GPU acceleration: </strong>
+                {diagnostics.next_steps}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Section Header: Top 3 Recommended vs All Tiers */}
       <div className="flex flex-wrap items-center justify-between gap-2">

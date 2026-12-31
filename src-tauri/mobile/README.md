@@ -25,9 +25,29 @@ and **screen keep-awake guards** during resumable GGUF model downloads.
    Add `src-tauri/mobile/ios/ForgeFableMobilePlugin.swift` to the generated Xcode Swift package /
    target exposing `@_cdecl("init_plugin_forge_fable_mobile")`.
 
-3. **Optional On-Device Inference Features:**
-   - Desktop & Android local GGUF LLM (`llama-cpp-2`): `--features local-llama` (enabled by default)
-   - Mobile NPU/Metal/Vulkan bridge stub: `--features mobile-npu`
+3. **On-Device Inference & Qualcomm Snapdragon NPU / GPU Acceleration:**
+   - Desktop & Android local GGUF LLM (`llama-cpp-2`): `--features local-llama` (enabled by default).
+   - **Qualcomm Snapdragon Hexagon NPU (`ggml-hexagon`):**
+     - `AndroidManifest.xml` declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`.
+     - `ForgeFableMobilePlugin.kt` configures `ADSP_LIBRARY_PATH` and `DSP_LIBRARY_PATH` at plugin initialization so FastRPC can locate bundled `libggml-htp-v*.so` DSP skels inside `nativeLibraryDir`.
+     - `src-tauri/gen/android/app/build.gradle.kts` enables `jniLibs.useLegacyPackaging = true` and `keepDebugSymbols.add("**/libggml-htp-*.so")` so Android extracts unstripped Hexagon DSP ELFs on disk.
+     - Install Qualcomm Hexagon SDK (6.x), set `$env:HEXAGON_SDK_ROOT`, and build via:
+       ```powershell
+       # Preflight check (inspects SDKs, manifest, and staged HTP skels)
+       powershell -ExecutionPolicy Bypass -File scripts\build-android-npu.ps1 -CheckOnly
+
+       # Build Android ARM64 APK with Qualcomm Hexagon HTP NPU (+ optional Vulkan/OpenCL GPU fallback)
+       powershell -ExecutionPolicy Bypass -File scripts\build-android-npu.ps1 -Hexagon -ApkOnly
+       powershell -ExecutionPolicy Bypass -File scripts\build-android-npu.ps1 -Hexagon -Vulkan -ApkOnly
+       ```
+   - **GPU Offload Fallback (`Vulkan` / `OpenCL` / `Metal`):**
+     - Android Adreno / Mali / Xclipse GPU: `--features local-llama-vulkan` or `--features local-llama-opencl`
+       ```powershell
+       powershell -ExecutionPolicy Bypass -File scripts\build-android-npu.ps1 -Vulkan -ApkOnly
+       powershell -ExecutionPolicy Bypass -File scripts\build-android-npu.ps1 -OpenCL -ApkOnly
+       ```
+     - iOS (`target_os = "ios"`): `llama-cpp-2/metal` is automatically enabled in `crates/rpg-llm/Cargo.toml`.
+   - **Runtime Verification:** Open **Settings → On-Device Models** on the target phone to inspect live `ggml` enumerated devices, `libcdsprpc.so` FastRPC availability, `libggml-htp-v*.so` skel presence, `ADSP_LIBRARY_PATH` status, and active offloaded layer count.
 
 4. **On-Device Offline Scene Art (`stable-diffusion.cpp` isolated shared library):**
    To avoid `ggml` symbol collisions with `llama-cpp-2`, `stable-diffusion.cpp` is compiled into a
@@ -36,6 +56,9 @@ and **screen keep-awake guards** during resumable GGUF model downloads.
    ```powershell
    # Build Android arm64-v8a libforge_sd.so and install into jniLibs/arm64-v8a/
    powershell -ExecutionPolicy Bypass -File scripts\build-sd-bridge.ps1 -Target android
+   # Optional: enable Qualcomm Hexagon NPU, Vulkan, or OpenCL in libforge_sd.so
+   powershell -ExecutionPolicy Bypass -File scripts\build-sd-bridge.ps1 -Target android -Hexagon
+   powershell -ExecutionPolicy Bypass -File scripts\build-sd-bridge.ps1 -Target android -Vulkan
 
    # Optional: also build desktop Windows forge_sd.dll
    powershell -ExecutionPolicy Bypass -File scripts\build-sd-bridge.ps1 -Target windows

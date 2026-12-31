@@ -7,6 +7,11 @@ license.workspace = true
 [features]
 default = []
 local-llama = ["dep:llama-cpp-2", "dep:encoding_rs"]
+local-llama-vulkan = ["local-llama", "llama-cpp-2/vulkan"]
+local-llama-opencl = ["local-llama", "llama-cpp-2/opencl"]
+local-llama-metal = ["local-llama", "llama-cpp-2/metal"]
+local-llama-cuda = ["local-llama", "llama-cpp-2/cuda"]
+local-llama-dynamic-backends = ["local-llama", "llama-cpp-2/dynamic-backends"]
 android-static-stdcxx = ["llama-cpp-2?/android-static-stdcxx"]
 mobile-npu = []
 
@@ -21,6 +26,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["metal"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

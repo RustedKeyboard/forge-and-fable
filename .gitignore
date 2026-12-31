@@ -8,6 +8,7 @@ node_modules/
 dist/
 build/
 .vite/
+.cloudflare/
 *.tsbuildinfo
 
 # Tauri v2 generated schemas & mobile build outputs

@@ -1,7 +1,9 @@
 param(
     [ValidateSet("android", "windows", "both")]
     [string]$Target = "android",
+    [switch]$Hexagon,
     [switch]$Vulkan,
+    [switch]$OpenCL,
     [string]$AndroidAbi = "arm64-v8a",
     [int]$AndroidPlatform = 28
 )
@@ -78,8 +80,19 @@ function Build-Android {
         "-DGGML_NATIVE=OFF",
         "-DGGML_LLAMAFILE=OFF"
     )
+    if ($Hexagon) {
+        $HexagonSdk = $env:HEXAGON_SDK_ROOT
+        if (-not $HexagonSdk -or -not (Test-Path $HexagonSdk)) {
+            throw "HEXAGON_SDK_ROOT is required for -Hexagon builds. Install Qualcomm Hexagon SDK and set `$env:HEXAGON_SDK_ROOT."
+        }
+        $cmakeArgs += "-DGGML_HEXAGON=ON"
+        $cmakeArgs += "-DHEXAGON_SDK_ROOT=$HexagonSdk"
+    }
     if ($Vulkan) {
         $cmakeArgs += "-DSD_VULKAN=ON"
+    }
+    if ($OpenCL) {
+        $cmakeArgs += "-DSD_OPENCL=ON"
     }
 
     Write-Host "Configuring Android ($AndroidAbi) libforge_sd.so..." -ForegroundColor Cyan
@@ -102,6 +115,16 @@ function Build-Android {
         if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed on $DestSo" }
     }
 
+    if ($Hexagon) {
+        $Skels = @(Get-ChildItem $BuildDir -Recurse -Filter "libggml-htp-v*.so" -ErrorAction SilentlyContinue)
+        foreach ($skel in $Skels) {
+            $destSkel = Join-Path $OutDir $skel.Name
+            # Never strip Hexagon DSP ELFs with ARM64 llvm-strip.
+            Copy-Item -Force $skel.FullName $destSkel
+            Write-Host "Installed Hexagon DSP skel -> $destSkel ($($skel.Length) bytes)" -ForegroundColor Green
+        }
+    }
+
     Write-Host "Installed Android isolated SD runtime -> $DestSo ($((Get-Item $DestSo).Length) bytes)" -ForegroundColor Green
 }
 
@@ -113,8 +136,19 @@ function Build-Windows {
         "-DCMAKE_BUILD_TYPE=Release",
         "-DGGML_NATIVE=OFF"
     )
+    if ($Hexagon) {
+        $HexagonSdk = $env:HEXAGON_SDK_ROOT
+        if (-not $HexagonSdk -or -not (Test-Path $HexagonSdk)) {
+            throw "HEXAGON_SDK_ROOT is required for -Hexagon builds. Install Qualcomm Hexagon SDK and set `$env:HEXAGON_SDK_ROOT."
+        }
+        $cmakeArgs += "-DGGML_HEXAGON=ON"
+        $cmakeArgs += "-DHEXAGON_SDK_ROOT=$HexagonSdk"
+    }
     if ($Vulkan) {
         $cmakeArgs += "-DSD_VULKAN=ON"
+    }
+    if ($OpenCL) {
+        $cmakeArgs += "-DSD_OPENCL=ON"
     }
 
     Write-Host "Configuring Windows x64 forge_sd.dll..." -ForegroundColor Cyan

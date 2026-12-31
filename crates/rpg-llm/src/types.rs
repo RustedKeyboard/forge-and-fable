@@ -277,3 +277,99 @@ impl TurnStatePayload {
         }
     }
 }
+
+/// User/system preference for selecting an on-device `llama.cpp` inference accelerator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAcceleratorPreference {
+    /// Automatically prefer NPU (e.g., Qualcomm Hexagon HTP / OpenVINO NPU),
+    /// then GPU (Vulkan / OpenCL / Metal / CUDA), then CPU fallback.
+    #[default]
+    Auto,
+    /// Prefer an NPU / dedicated AI accelerator (falls back gracefully if unavailable).
+    Npu,
+    /// Prefer GPU offload (Vulkan / OpenCL / Metal / CUDA; falls back to CPU if unavailable).
+    Gpu,
+    /// Force 100% CPU execution (`n_gpu_layers = 0`).
+    Cpu,
+}
+
+/// Normalized hardware category for a `ggml` runtime backend device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeDeviceKind {
+    Npu,
+    Gpu,
+    IntegratedGpu,
+    Accelerator,
+    Cpu,
+    Unknown,
+}
+
+impl RuntimeDeviceKind {
+    pub const fn is_npu_tier(self) -> bool {
+        matches!(self, Self::Npu | Self::Accelerator)
+    }
+
+    pub const fn is_gpu_tier(self) -> bool {
+        matches!(self, Self::Gpu | Self::IntegratedGpu)
+    }
+}
+
+/// Live `ggml` backend device discovered by `llama.cpp` at runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeBackendDevice {
+    pub index: usize,
+    pub name: String,
+    pub description: String,
+    pub backend: String,
+    pub device_kind: RuntimeDeviceKind,
+    pub memory_total_mb: u64,
+    pub memory_free_mb: u64,
+}
+
+/// Verification snapshot of the actual backend used to load the current local GGUF model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveLocalBackendStatus {
+    pub model_name: String,
+    pub device_index: Option<usize>,
+    pub device_name: String,
+    pub backend: String,
+    pub device_kind: RuntimeDeviceKind,
+    pub offloaded_layers: u32,
+    pub is_using_npu: bool,
+    pub is_using_gpu: bool,
+    pub fallback_reason: Option<String>,
+}
+
+/// Complete runtime verification report for the compiled-in `llama.cpp` backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalRuntimeProbe {
+    pub local_llama_compiled: bool,
+    pub compiled_backends: Vec<String>,
+    pub supports_gpu_offload: bool,
+    pub npu_available: bool,
+    pub gpu_available: bool,
+    pub devices: Vec<RuntimeBackendDevice>,
+    pub recommended_device_name: Option<String>,
+    pub recommended_backend: String,
+    pub active_backend: Option<ActiveLocalBackendStatus>,
+    pub diagnostic_note: String,
+}
+
+impl LocalRuntimeProbe {
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            local_llama_compiled: false,
+            compiled_backends: Vec::new(),
+            supports_gpu_offload: false,
+            npu_available: false,
+            gpu_available: false,
+            devices: Vec::new(),
+            recommended_device_name: None,
+            recommended_backend: "unavailable".to_string(),
+            active_backend: None,
+            diagnostic_note: reason.into(),
+        }
+    }
+}

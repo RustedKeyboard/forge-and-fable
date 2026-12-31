@@ -1,0 +1,342 @@
+name: Android Snapdragon Hexagon NPU APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/rpg-llm/**'
+      - 'crates/rpg-core/**'
+      - 'crates/rpg-net/**'
+      - 'src-tauri/**'
+      - 'src/**'
+      - 'scripts/cmake/hexagon-env.cmake'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android-npu-apk.yml'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Android build type'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      enable_hexagon:
+        description: 'Build Qualcomm Snapdragon Hexagon NPU backend (ggml-hexagon + HTP skels)'
+        required: true
+        default: true
+        type: boolean
+      publish_release:
+        description: 'Publish APK to GitHub Releases'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-npu-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-npu-apk:
+    name: Build Android ARM64 APK (Qualcomm Hexagon NPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      ANDROID_API_LEVEL: '28'
+      BUILD_TYPE: ${{ github.event.inputs.build_type || 'release' }}
+      ENABLE_HEXAGON: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_hexagon) || 'true' }}
+      PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish_release) || 'true' }}
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk || true
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup JDK 21 (required by Gradle 9.9.2 / AGP 9.5.2)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64-hexagon-${{ env.BUILD_TYPE }}
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-android-
+
+      - name: Install host build dependencies and Android SDK API 36
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev \
+            llvm-dev \
+            cmake \
+            ninja-build \
+            pkg-config \
+            binutils \
+            unzip
+
+          LIBCLANG_SO=$(find /usr/lib -name 'libclang.so*' 2>/dev/null | head -n 1)
+          if [ -z "$LIBCLANG_SO" ]; then
+            echo "ERROR: libclang.so not found after installing libclang-dev" >&2
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_SO")" >> "$GITHUB_ENV"
+          echo "Resolved LIBCLANG_PATH=$(dirname "$LIBCLANG_SO")"
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Extract Qualcomm Snapdragon Hexagon SDK & Android NDK r28b
+        run: |
+          TOOLCHAIN_IMAGE="ghcr.io/snapdragon-toolchain/arm64-android:v0.7"
+          docker pull --platform linux/amd64 "$TOOLCHAIN_IMAGE"
+          docker create --name snapdragon-tc "$TOOLCHAIN_IMAGE"
+
+          sudo mkdir -p /opt/hexagon /opt/android-ndk
+          sudo docker cp snapdragon-tc:/opt/hexagon/. /opt/hexagon/
+          sudo docker cp snapdragon-tc:/opt/android-ndk-r28b/. /opt/android-ndk/
+          docker rm snapdragon-tc
+          docker rmi "$TOOLCHAIN_IMAGE"
+          sudo chown -R "$(id -u):$(id -g)" /opt/hexagon /opt/android-ndk
+
+          HEX_ROOT=$(find /opt/hexagon -maxdepth 2 -name 'hexagon_sdk.json' -printf '%h\n' | head -n 1)
+          if [ -z "$HEX_ROOT" ]; then
+            echo "ERROR: hexagon_sdk.json not found under /opt/hexagon" >&2
+            ls -la /opt/hexagon
+            exit 1
+          fi
+          if [ ! -f /opt/android-ndk/build/cmake/android.toolchain.cmake ]; then
+            echo "ERROR: Android NDK toolchain not found under /opt/android-ndk" >&2
+            ls -la /opt/android-ndk
+            exit 1
+          fi
+
+          echo "HEXAGON_SDK_ROOT=$HEX_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=/opt/android-ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=/opt/android-ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=/opt/android-ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=/opt/android-ndk" >> "$GITHUB_ENV"
+
+          if [ "${ENABLE_HEXAGON}" = "true" ]; then
+            echo "GGML_HEXAGON=ON" >> "$GITHUB_ENV"
+            echo "CMAKE_PROJECT_INCLUDE=${GITHUB_WORKSPACE}/scripts/cmake/hexagon-env.cmake" >> "$GITHUB_ENV"
+          fi
+
+          echo "Resolved HEXAGON_SDK_ROOT=$HEX_ROOT"
+          echo "Resolved NDK_HOME=/opt/android-ndk"
+          df -h /
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Configure optional release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; Gradle will use debug signing (ready to sideload)."
+            exit 0
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > src-tauri/gen/android/release.keystore
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=../release.keystore
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+
+      - name: Pre-build rpg-llm with Hexagon NPU & stage HTP DSP skels
+        if: env.ENABLE_HEXAGON == 'true'
+        run: |
+          TOOLCHAIN_BIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${TOOLCHAIN_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          export CXX_aarch64_linux_android="${TOOLCHAIN_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang++"
+          export AR_aarch64_linux_android="${TOOLCHAIN_BIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+
+          PROFILE_DIR="release"
+          CARGO_FLAGS="--release"
+          if [ "${BUILD_TYPE}" = "debug" ]; then
+            PROFILE_DIR="debug"
+            CARGO_FLAGS=""
+          fi
+
+          echo "Pre-building rpg-llm (GGML_HEXAGON=ON, profile=${PROFILE_DIR})..."
+          cargo build -p rpg-llm --target aarch64-linux-android ${CARGO_FLAGS}
+
+          JNILIBS_DIR="src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNILIBS_DIR"
+
+          SKELS=$(find "target/aarch64-linux-android/${PROFILE_DIR}/build" -name 'libggml-htp-v*.so' -type f)
+          if [ -z "$SKELS" ]; then
+            echo "ERROR: GGML_HEXAGON=ON build produced no libggml-htp-v*.so skels!" >&2
+            exit 1
+          fi
+
+          for skel in $SKELS; do
+            base=$(basename "$skel")
+            cp -f "$skel" "${JNILIBS_DIR}/${base}"
+            echo "Staged Hexagon DSP skel: ${JNILIBS_DIR}/${base} ($(stat -c%s "$skel") bytes)"
+          done
+
+          for arch in v73 v75 v79 v81; do
+            if [ ! -f "${JNILIBS_DIR}/libggml-htp-${arch}.so" ]; then
+              echo "ERROR: Expected Hexagon skel libggml-htp-${arch}.so missing from ${JNILIBS_DIR}" >&2
+              ls -la "$JNILIBS_DIR"
+              exit 1
+            fi
+          done
+          ls -lh "$JNILIBS_DIR"
+
+      - name: Build Android ARM64 APK via Tauri
+        run: |
+          chmod +x src-tauri/gen/android/gradlew
+          TAURI_ARGS=(tauri android build --apk --target aarch64)
+          if [ "${BUILD_TYPE}" = "debug" ]; then
+            TAURI_ARGS+=(--debug)
+          fi
+          echo "Running: npx ${TAURI_ARGS[*]}"
+          npx "${TAURI_ARGS[@]}"
+
+      - name: Verify APK native libraries and Hexagon ELF integrity
+        id: verify_apk
+        run: |
+          APP_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          APK_DIR="src-tauri/gen/android/app/build/outputs/apk"
+          echo "Generated APK files:"
+          find "$APK_DIR" -name '*.apk' -exec ls -lh {} +
+
+          APK_PATH=$(find "$APK_DIR" -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find "$APK_DIR" -name '*.apk' | sort | head -n 1)
+          fi
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: No APK found under $APK_DIR" >&2
+            exit 1
+          fi
+
+          echo "Inspecting APK: $APK_PATH"
+          APK_LIBS=$(unzip -l "$APK_PATH" | grep 'lib/arm64-v8a/' || true)
+          echo "$APK_LIBS"
+
+          echo "$APK_LIBS" | grep -q 'lib/arm64-v8a/libforge_and_fable_lib.so' || {
+            echo "ERROR: libforge_and_fable_lib.so missing from APK!" >&2
+            exit 1
+          }
+
+          if [ "${ENABLE_HEXAGON}" = "true" ]; then
+            TMP_VERIFY=$(mktemp -d)
+            for arch in v73 v75 v79 v81; do
+              echo "$APK_LIBS" | grep -q "lib/arm64-v8a/libggml-htp-${arch}.so" || {
+                echo "ERROR: libggml-htp-${arch}.so missing from APK!" >&2
+                exit 1
+              }
+              unzip -p "$APK_PATH" "lib/arm64-v8a/libggml-htp-${arch}.so" > "${TMP_VERIFY}/libggml-htp-${arch}.so"
+              MACHINE=$(readelf -h "${TMP_VERIFY}/libggml-htp-${arch}.so" | grep 'Machine:')
+              echo "  libggml-htp-${arch}.so -> ${MACHINE}"
+              echo "$MACHINE" | grep -qi 'Hexagon' || {
+                echo "ERROR: libggml-htp-${arch}.so is not a valid Qualcomm Hexagon ELF!" >&2
+                exit 1
+              }
+            done
+            rm -rf "$TMP_VERIFY"
+          fi
+
+          SUFFIX=$([ "${ENABLE_HEXAGON}" = "true" ] && echo "hexagon-npu" || echo "cpu")
+          OUT_NAME="forge-and-fable-v${APP_VERSION}-arm64-${SUFFIX}-${BUILD_TYPE}.apk"
+          mkdir -p dist-apk
+          cp -f "$APK_PATH" "dist-apk/${OUT_NAME}"
+          sha256sum "dist-apk/${OUT_NAME}" > "dist-apk/${OUT_NAME}.sha256"
+
+          echo "apk_path=dist-apk/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=dist-apk/${OUT_NAME}.sha256" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK as GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-and-fable-android-arm64-${{ env.ENABLE_HEXAGON == 'true' && 'hexagon-npu' || 'cpu' }}-${{ env.BUILD_TYPE }}
+          path: |
+            ${{ steps.verify_apk.outputs.apk_path }}
+            ${{ steps.verify_apk.outputs.sha_path }}
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.verify_apk.outputs.app_version }}-android-npu"
+          TITLE="Forge & Fable v${{ steps.verify_apk.outputs.app_version }} (Android Snapdragon Hexagon NPU)"
+          APK_FILE="${{ steps.verify_apk.outputs.apk_path }}"
+          SHA_FILE="${{ steps.verify_apk.outputs.sha_path }}"
+
+          NOTES=$(cat <<EOF
+          Automated Qualcomm Snapdragon Hexagon NPU (\`ggml-hexagon\`) Android ARM64 build.
+
+          - **Commit:** \`${{ github.sha }}\`
+          - **Build type:** \`${{ env.BUILD_TYPE }}\`
+          - **Hexagon NPU enabled:** \`${{ env.ENABLE_HEXAGON }}\` (bundled \`libggml-htp-v73/v75/v79/v81.so\`, verified intact \`EM_HEXAGON\` ELFs)
+          - **Install:** Download \`${{ steps.verify_apk.outputs.apk_name }}\` directly on your Snapdragon Android phone and sideload it.
+          - **Verify NPU on device:** Open **Settings -> On-Device Models -> NPU & Inference Backend Verification** and check that \`libcdsprpc.so: OK\`, \`HTP Skels: Bundled\`, and \`ADSP_LIBRARY_PATH: Set\`.
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --prerelease
+            gh release upload "$TAG" "$APK_FILE" "$SHA_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" "$SHA_FILE" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --prerelease \
+              --target "${{ github.sha }}"
+          fi

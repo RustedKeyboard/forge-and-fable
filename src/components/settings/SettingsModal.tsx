@@ -20,12 +20,23 @@ import type {
   CampaignState,
   ImageProviderKind,
   LlmProviderKind,
+  LocalAcceleratorPreference,
   NatDiagnosticReport,
   PublicSettingsView,
   SceneArtCacheStats,
 } from '../../types/ipc';
 import { formatError } from '../../lib/srd';
 import { api } from '../../lib/tauri';
+import {
+  getPersistentStorageStatus,
+  isIosDevice,
+  isPwaStandalone,
+  isTauriRuntime,
+  supportsNativeLocalModels,
+  supportsNativeMultiplayer,
+  supportsWebShareFiles,
+  type PersistentStorageStatus,
+} from '../../lib/pwa/platform';
 import { audioEngine } from '../../lib/audioEngine';
 import { MobileModelsPanel } from './MobileModelsPanel';
 import { LocalImageModelsPanel } from './LocalImageModelsPanel';
@@ -78,9 +89,17 @@ const PROVIDER_PRESETS = [
     label: 'OpenRouter',
     kind: 'open_ai_compatible' as LlmProviderKind,
     baseUrl: 'https://openrouter.ai/api/v1',
-    model: 'anthropic/claude-3.5-sonnet',
-    inPrice: '3.00',
-    outPrice: '15.00',
+    model: 'google/gemini-2.5-flash',
+    inPrice: '0.15',
+    outPrice: '0.60',
+  },
+  {
+    label: 'Groq (Llama 3.3 70B)',
+    kind: 'open_ai_compatible' as LlmProviderKind,
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'llama-3.3-70b-versatile',
+    inPrice: '0.59',
+    outPrice: '0.79',
   },
 ];
 
@@ -122,6 +141,30 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [storageStatus, setStorageStatus] = useState<PersistentStorageStatus | null>(null);
+
+  const nativeRuntime = isTauriRuntime();
+  const visibleTabs = (
+    [
+      { id: 'providers', label: 'Providers & Keys', icon: KeyRound, show: true },
+      { id: 'audio_art', label: 'Audio & Art', icon: Volume2, show: true },
+      { id: 'mobile_models', label: 'On-Device Models', icon: Smartphone, show: supportsNativeLocalModels() },
+      { id: 'multiplayer', label: 'Multiplayer P2P', icon: Users, show: supportsNativeMultiplayer() },
+      { id: 'backup', label: 'Export & Backup', icon: Database, show: true },
+    ] as const
+  ).filter((t) => t.show);
+
+  useEffect(() => {
+    if (!visibleTabs.some((t) => t.id === activeTab)) {
+      setActiveTab('providers');
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (!nativeRuntime) {
+      void getPersistentStorageStatus().then(setStorageStatus);
+    }
+  }, [nativeRuntime]);
 
   useEffect(() => {
     Promise.all([
@@ -351,18 +394,39 @@ export function SettingsModal({
         campaign_id: activeCampaign.campaign_id,
         write_to_exports_dir: true,
       });
-      // Also trigger a browser download for convenience
+      const filename = `${activeCampaign.campaign_id}.fable.json`;
       const blob = new Blob([res.bundle_json], { type: 'application/json' });
+
+      // Prefer native iOS Share Sheet ("Save to Files" / iCloud Drive / AirDrop) on mobile web
+      if (!nativeRuntime && supportsWebShareFiles()) {
+        const file = new File([blob], filename, { type: 'application/json' });
+        try {
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({
+              files: [file],
+              title: `${activeCampaign.title} — Forge & Fable Backup`,
+            });
+            setExportMessage(`Shared ${filename} via iOS Share Sheet.`);
+            return;
+          }
+        } catch (shareErr) {
+          if (shareErr instanceof DOMException && shareErr.name === 'AbortError') {
+            return;
+          }
+          // Fall through to standard browser download
+        }
+      }
+
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${activeCampaign.campaign_id}.fable.json`;
+      a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
       setExportMessage(
         res.written_path
           ? `Exported to ${res.written_path} and downloaded.`
-          : 'Campaign bundle downloaded as .fable.json.',
+          : `Campaign bundle downloaded as ${filename}.`,
       );
     } catch (err) {
       setError(formatError(err));
@@ -410,7 +474,7 @@ export function SettingsModal({
           <div className="flex items-center gap-2 min-w-0">
             <Settings className="h-5 w-5 shrink-0 text-amber-400" />
             <h2 className="truncate font-serif text-base font-bold text-parchment-50 sm:text-lg">
-              Settings &amp; On-Device Models
+              {nativeRuntime ? 'Settings & On-Device Models' : 'Settings'}
             </h2>
           </div>
           <button
@@ -425,15 +489,7 @@ export function SettingsModal({
 
         {/* Mobile-Friendly Settings Tabs */}
         <div className="flex items-center gap-1 overflow-x-auto border-b border-obsidian-800 bg-obsidian-950/70 px-3 py-2 text-xs">
-          {(
-            [
-              { id: 'providers', label: 'Providers & Keys', icon: KeyRound },
-              { id: 'audio_art', label: 'Audio & Art', icon: Volume2 },
-              { id: 'mobile_models', label: 'On-Device Models', icon: Smartphone },
-              { id: 'multiplayer', label: 'Multiplayer P2P', icon: Users },
-              { id: 'backup', label: 'Export & Backup', icon: Database },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
+          {visibleTabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
@@ -488,7 +544,7 @@ export function SettingsModal({
                     Quick Provider Presets
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {PROVIDER_PRESETS.map((p) => (
+                    {PROVIDER_PRESETS.filter((p) => nativeRuntime || p.kind !== 'ollama').map((p) => (
                       <button
                         key={p.label}
                         type="button"
@@ -499,6 +555,13 @@ export function SettingsModal({
                       </button>
                     ))}
                   </div>
+                  {!nativeRuntime && (
+                    <p className="text-[11px] text-parchment-400 leading-relaxed">
+                      In iOS/Web PWA mode, requests stream directly from your browser over HTTPS.
+                      Choose a CORS-enabled OpenAI-compatible provider (OpenRouter, Gemini, OpenAI,
+                      or Groq) and save your API key below.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -516,10 +579,16 @@ export function SettingsModal({
                       }
                       className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-parchment-100"
                     >
-                      <option value="ollama">Local Ollama</option>
+                      {nativeRuntime && <option value="ollama">Local Ollama</option>}
                       <option value="open_ai_compatible">OpenAI-Compatible (BYOK)</option>
-                      <option value="local_llama_cpp">Local llama.cpp (On-Device GGUF)</option>
-                      <option value="mobile_npu">Mobile NPU / Metal / Vulkan Bridge</option>
+                      {nativeRuntime && (
+                        <option value="local_llama_cpp">Local llama.cpp (On-Device GGUF)</option>
+                      )}
+                      {nativeRuntime && (
+                        <option value="mobile_npu">
+                          Mobile NPU (Snapdragon Hexagon / Auto Fallback)
+                        </option>
+                      )}
                     </select>
                   </div>
                   <div>
@@ -538,6 +607,56 @@ export function SettingsModal({
                     Local GGUF: {draft.local_model_path}
                   </div>
                 )}
+
+                {nativeRuntime &&
+                  (draft.provider_kind === 'local_llama_cpp' ||
+                    draft.provider_kind === 'mobile_npu') && (
+                    <div className="grid grid-cols-1 gap-3 rounded-xl border border-obsidian-700 bg-obsidian-950/60 p-3 sm:grid-cols-2">
+                      <div>
+                        <label className="text-parchment-400">On-Device Accelerator</label>
+                        <select
+                          value={draft.local_accelerator}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              local_accelerator: e.target.value as LocalAcceleratorPreference,
+                            })
+                          }
+                          className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 text-parchment-100"
+                        >
+                          <option value="auto">Auto (NPU → GPU → CPU)</option>
+                          <option value="npu">Prefer NPU (Snapdragon Hexagon)</option>
+                          <option value="gpu">Prefer GPU (Vulkan / OpenCL / Metal)</option>
+                          <option value="cpu">CPU Only (0 offload layers)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-parchment-400">
+                          Offloaded Layers (blank = Auto)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="999"
+                          placeholder="Auto (all layers on NPU/GPU)"
+                          value={draft.local_gpu_layers ?? ''}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            if (!raw) {
+                              setDraft({ ...draft, local_gpu_layers: null });
+                            } else {
+                              const parsed = Math.max(0, Math.min(999, Math.floor(Number(raw))));
+                              setDraft({
+                                ...draft,
+                                local_gpu_layers: Number.isNaN(parsed) ? null : parsed,
+                              });
+                            }
+                          }}
+                          className="mt-1 w-full rounded-lg border border-obsidian-700 bg-obsidian-950 px-2.5 py-1.5 font-mono text-parchment-100"
+                        />
+                      </div>
+                    </div>
+                  )}
 
                 {(draft.provider_kind === 'ollama' ||
                   draft.provider_kind === 'open_ai_compatible') && (
@@ -742,7 +861,9 @@ export function SettingsModal({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-parchment-100">
                       <ImageIcon className="h-4 w-4 text-amber-400" />
-                      Optional Async AI Scene Art (SQLite Prompt-Hash PNG Cache)
+                      {nativeRuntime
+                        ? 'Optional Async AI Scene Art (SQLite Prompt-Hash PNG Cache)'
+                        : 'Optional BYOK AI Scene Art (IndexedDB Prompt-Hash Cache)'}
                     </div>
                     <label className="flex items-center gap-1.5 text-parchment-200 cursor-pointer">
                       <input
@@ -756,7 +877,9 @@ export function SettingsModal({
                               enabled: e.target.checked,
                               provider_kind:
                                 e.target.checked && draft.image_art.provider_kind === 'disabled'
-                                  ? 'automatic1111_forge'
+                                  ? nativeRuntime
+                                    ? 'automatic1111_forge'
+                                    : 'open_ai_compatible'
                                   : draft.image_art.provider_kind,
                             },
                           })
@@ -770,13 +893,15 @@ export function SettingsModal({
                   <div className="flex flex-wrap gap-1.5">
                     {(
                       [
-                        { kind: 'disabled', label: 'Offline Only' },
-                        { kind: 'local_on_device', label: 'On-Device SD (Offline)' },
-                        { kind: 'automatic1111_forge', label: 'Local Forge / A1111' },
-                        { kind: 'comfy_ui', label: 'Local ComfyUI' },
-                        { kind: 'open_ai_compatible', label: 'BYOK OpenAI Images' },
+                        { kind: 'disabled', label: 'Offline Only', web: true },
+                        { kind: 'local_on_device', label: 'On-Device SD (Offline)', web: false },
+                        { kind: 'automatic1111_forge', label: 'Local Forge / A1111', web: false },
+                        { kind: 'comfy_ui', label: 'Local ComfyUI', web: false },
+                        { kind: 'open_ai_compatible', label: 'BYOK OpenAI Images', web: true },
                       ] as const
-                    ).map((p) => (
+                    )
+                      .filter((p) => nativeRuntime || p.web)
+                      .map((p) => (
                       <button
                         key={p.kind}
                         type="button"
@@ -1258,7 +1383,7 @@ export function SettingsModal({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-semibold text-parchment-100">
                     <KeyRound className="h-4 w-4 text-amber-400" />
-                    BYOK API Key (OS SecretStore)
+                    {nativeRuntime ? 'BYOK API Key (OS SecretStore)' : 'BYOK API Key (Local Browser Storage)'}
                   </div>
                   <div className="flex items-center gap-2 text-[11px]">
                     <span className="rounded bg-obsidian-800 px-2 py-0.5 font-mono text-parchment-300">
@@ -1276,8 +1401,9 @@ export function SettingsModal({
                   </div>
                 </div>
                 <p className="text-[11px] text-parchment-400">
-                  API keys are stored exclusively in the OS Keychain / Credential Manager / Android
-                  Keystore and never written to settings.json.
+                  {nativeRuntime
+                    ? 'API keys are stored exclusively in the OS Keychain / Credential Manager / Android Keystore and never written to settings.json.'
+                    : 'Stored locally in your browser IndexedDB for this device only and sent directly to your configured provider Base URL.'}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <input
@@ -1391,10 +1517,38 @@ export function SettingsModal({
                   </div>
                 </div>
 
+                {!nativeRuntime && (
+                  <div className="rounded-lg border border-obsidian-700 bg-obsidian-900/80 px-3 py-2 text-[11px] text-parchment-300 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-parchment-100">
+                        Browser Storage Protection
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                          storageStatus === 'persisted' || isPwaStandalone()
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {isPwaStandalone()
+                          ? 'Home Screen Protected'
+                          : storageStatus === 'persisted'
+                            ? 'Persistent Storage'
+                            : 'Standard Browser Cache'}
+                      </span>
+                    </div>
+                    <p className="text-parchment-400 leading-relaxed">
+                      {isIosDevice() && !isPwaStandalone()
+                        ? 'Tip: On iOS Safari, add Forge & Fable to your Home Screen to protect IndexedDB saves from 7-day inactivity eviction. You can also export .fable.json backups to iCloud Drive at any time.'
+                        : 'Campaigns are stored locally in IndexedDB and export as schema-v1 .fable.json bundles compatible with Windows & Android Forge & Fable.'}
+                    </p>
+                  </div>
+                )}
+
                 <div className="border-t border-obsidian-800 pt-2 font-mono text-[10px] text-parchment-400 space-y-0.5 break-all">
-                  <div>SQLite DB: {view.db_path}</div>
-                  <div>Exports Dir: {view.exports_dir}</div>
-                  <div>Models Dir: {view.models_dir}</div>
+                  <div>{nativeRuntime ? 'SQLite DB' : 'Local Store'}: {view.db_path}</div>
+                  <div>Exports: {view.exports_dir}</div>
+                  {nativeRuntime && <div>Models Dir: {view.models_dir}</div>}
                 </div>
               </div>
           )}

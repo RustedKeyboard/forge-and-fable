@@ -42,7 +42,13 @@ import {
   getClassInfo,
   proficiencyBonus,
 } from './lib/srd';
-import { api, isTauriRuntime } from './lib/tauri';
+import { api } from './lib/tauri';
+import {
+  getRuntimeLabel,
+  supportsNativeLocalModels,
+  supportsNativeMultiplayer,
+} from './lib/pwa/platform';
+import { IosInstallBanner } from './components/pwa/IosInstallBanner';
 import { audioEngine } from './lib/audioEngine';
 import { PlayView } from './components/play/PlayView';
 import { CharacterDrawer } from './components/play/CharacterDrawer';
@@ -625,6 +631,10 @@ export function App() {
       }
     };
 
+    if (!supportsNativeMultiplayer()) {
+      return;
+    }
+
     api
       .subscribeMultiplayerEvents(onMpEvent)
       .then((initialStatus) => {
@@ -1156,7 +1166,7 @@ export function App() {
                 Forge &amp; Fable
               </div>
               <div className="text-[10px] text-parchment-400">
-                {isTauriRuntime() ? 'Tauri Desktop/Mobile' : 'Browser Preview Mode'}
+                {getRuntimeLabel()}
               </div>
             </div>
           </div>
@@ -1243,31 +1253,33 @@ export function App() {
 
         {/* Right Utility: Multiplayer + Chat + Audio Mixer + Token Meter + Drawer + Settings */}
         <div className="flex items-center gap-1.5 sm:gap-2">
-          <button
-            type="button"
-            onClick={() => setShowMultiplayerModal(true)}
-            title="P2P Multiplayer Lobby & Relay Diagnostics"
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
-              mpRole === 'host'
-                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
-                : mpRole === 'guest'
-                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
-                  : 'border-obsidian-700 bg-obsidian-850 text-parchment-200 hover:border-amber-500/40 hover:text-amber-200'
-            }`}
-          >
-            {mpRole === 'host' ? (
-              <Crown className="h-3.5 w-3.5 text-amber-300" />
-            ) : (
-              <Users className="h-3.5 w-3.5" />
-            )}
-            <span className="hidden sm:inline">
-              {mpRole === 'host'
-                ? `Host (${connectedPeerCount}/${multiplayerStatus?.max_party_size ?? 4})`
-                : mpRole === 'guest'
-                  ? `Guest (${connectedPeerCount})`
-                  : 'Multiplayer'}
-            </span>
-          </button>
+          {supportsNativeMultiplayer() && (
+            <button
+              type="button"
+              onClick={() => setShowMultiplayerModal(true)}
+              title="P2P Multiplayer Lobby & Relay Diagnostics"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                mpRole === 'host'
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+                  : mpRole === 'guest'
+                    ? 'border-sky-400/60 bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
+                    : 'border-obsidian-700 bg-obsidian-850 text-parchment-200 hover:border-amber-500/40 hover:text-amber-200'
+              }`}
+            >
+              {mpRole === 'host' ? (
+                <Crown className="h-3.5 w-3.5 text-amber-300" />
+              ) : (
+                <Users className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {mpRole === 'host'
+                  ? `Host (${connectedPeerCount}/${multiplayerStatus?.max_party_size ?? 4})`
+                  : mpRole === 'guest'
+                    ? `Guest (${connectedPeerCount})`
+                    : 'Multiplayer'}
+              </span>
+            </button>
+          )}
 
           {mpRole !== 'offline' && (
             <button
@@ -1327,6 +1339,9 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {/* iOS Safari Add-to-Home-Screen Guide & Offline PWA Update Notice */}
+      <IosInstallBanner />
 
       {/* Global Error Bar */}
       {globalError && (
@@ -1501,32 +1516,36 @@ export function App() {
             <PanelRight className="h-4 w-4" />
             Sheet
           </button>
-          <button
-            type="button"
-            onClick={() => setShowMultiplayerModal(true)}
-            className={`relative touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-medium transition ${
-              mpRole !== 'offline'
-                ? 'text-amber-300'
-                : 'text-parchment-400 hover:text-amber-300'
-            }`}
-          >
-            <Users className="h-4 w-4" />
-            Party
-            {partyChatUnread > 0 && (
-              <span className="absolute right-1.5 top-1 h-2 w-2 rounded-full bg-amber-400" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsInitialTab('mobile_models');
-              setShowSettings(true);
-            }}
-            className="touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-medium text-parchment-400 hover:text-amber-300"
-          >
-            <Smartphone className="h-4 w-4" />
-            Models
-          </button>
+          {supportsNativeMultiplayer() && (
+            <button
+              type="button"
+              onClick={() => setShowMultiplayerModal(true)}
+              className={`relative touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-medium transition ${
+                mpRole !== 'offline'
+                  ? 'text-amber-300'
+                  : 'text-parchment-400 hover:text-amber-300'
+              }`}
+            >
+              <Users className="h-4 w-4" />
+              Party
+              {partyChatUnread > 0 && (
+                <span className="absolute right-1.5 top-1 h-2 w-2 rounded-full bg-amber-400" />
+              )}
+            </button>
+          )}
+          {supportsNativeLocalModels() && (
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsInitialTab('mobile_models');
+                setShowSettings(true);
+              }}
+              className="touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg px-2.5 py-1 text-[10px] font-medium text-parchment-400 hover:text-amber-300"
+            >
+              <Smartphone className="h-4 w-4" />
+              Models
+            </button>
+          )}
         </nav>
       )}
 

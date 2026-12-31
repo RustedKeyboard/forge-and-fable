@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use rpg_llm::{
-    LlmProvider, OpenAiCompatible, OpenAiCompatibleConfig, PricingRates, TurnExecutionConfig,
+    LlmProvider, LocalAcceleratorPreference, OpenAiCompatible, OpenAiCompatibleConfig,
+    PricingRates, TurnExecutionConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +268,10 @@ pub struct AppSettings {
     pub hot_window_turns: u64,
     pub local_model_path: Option<String>,
     #[serde(default)]
+    pub local_accelerator: LocalAcceleratorPreference,
+    #[serde(default)]
+    pub local_gpu_layers: Option<u32>,
+    #[serde(default)]
     pub image_art: ImageArtSettings,
     #[serde(default)]
     pub audio: AudioSettings,
@@ -290,6 +295,8 @@ impl Default for AppSettings {
             graphics_modular: true,
             hot_window_turns: 6,
             local_model_path: None,
+            local_accelerator: LocalAcceleratorPreference::Auto,
+            local_gpu_layers: None,
             image_art: ImageArtSettings::default(),
             audio: AudioSettings::default(),
             multiplayer: MultiplayerSettings::default(),
@@ -419,6 +426,8 @@ impl AppSettings {
                 #[cfg(feature = "local-llama")]
                 {
                     let mut cfg = rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone())
+                        .with_accelerator_preference(self.local_accelerator)
+                        .with_gpu_layers_opt(self.local_gpu_layers)
                         .with_timeout_secs(self.timeout_secs);
                     if let Ok(catalog) = crate::hardware_profiler::load_mobile_model_catalog() {
                         if let Some((_, spec)) =
@@ -442,8 +451,14 @@ impl AppSettings {
                 {
                     if let Some(ref path_str) = self.local_model_path {
                         if Path::new(path_str).exists() {
+                            let effective_pref = match self.local_accelerator {
+                                LocalAcceleratorPreference::Auto => LocalAcceleratorPreference::Npu,
+                                explicit => explicit,
+                            };
                             let mut cfg =
                                 rpg_llm::LocalLlamaCppConfig::new(path_str, self.model.clone())
+                                    .with_accelerator_preference(effective_pref)
+                                    .with_gpu_layers_opt(self.local_gpu_layers)
                                     .with_timeout_secs(self.timeout_secs);
                             if let Ok(catalog) =
                                 crate::hardware_profiler::load_mobile_model_catalog()

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use rpg_llm::{LocalAcceleratorPreference, LocalRuntimeProbe};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -93,6 +94,28 @@ pub struct HardwareProfile {
     pub low_memory_device: bool,
     pub detected_tier_id: String,
     pub ram_overridden: bool,
+    pub npu_detected: bool,
+    pub npu_vendor_or_name: Option<String>,
+    pub npu_runtime_ready: bool,
+    pub has_hexagon_rpc: bool,
+    pub has_hexagon_skels: bool,
+    pub hexagon_adsp_path_configured: bool,
+    pub active_inference_backend: String,
+    pub runtime_probe: LocalRuntimeProbe,
+}
+
+/// Live NPU/GPU/CPU verification report exposed directly via `get_local_runtime_diagnostics`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalRuntimeDiagnostics {
+    pub configured_preference: LocalAcceleratorPreference,
+    pub configured_gpu_layers: Option<u32>,
+    pub hardware: HardwareProfile,
+    pub is_npu_hardware_detected: bool,
+    pub is_npu_runtime_ready: bool,
+    pub is_using_npu: bool,
+    pub is_using_gpu: bool,
+    pub summary: String,
+    pub next_steps: Option<String>,
 }
 
 /// Single catalog model enriched with hardware fit flags and local download status.
@@ -278,7 +301,21 @@ pub fn inspect_model_install_status(models_dir: &Path, spec: &MobileModelSpec) -
     ModelInstallStatus::NotDownloaded
 }
 
-/// Probes current device RAM, SoC/CPU, storage, and accelerator capabilities.
+/// Probes the live `llama.cpp` runtime for compiled-in & active NPU/GPU/CPU devices.
+pub fn probe_local_runtime() -> LocalRuntimeProbe {
+    #[cfg(feature = "local-llama")]
+    {
+        rpg_llm::probe_local_llama_runtime()
+    }
+    #[cfg(not(feature = "local-llama"))]
+    {
+        LocalRuntimeProbe::unavailable(
+            "Binary was compiled without `--features local-llama`; on-device GGUF inference is unavailable.",
+        )
+    }
+}
+
+/// Probes current device RAM, SoC/CPU, storage, NPU hardware, and live `llama.cpp` runtime devices.
 pub fn detect_hardware_profile(
     models_dir: &Path,
     native_override: Option<NativeHardwareSnapshot>,
@@ -296,6 +333,7 @@ pub fn detect_hardware_profile(
     let os_cpu = probe_cpu_or_soc_name();
 
     let native = native_override.unwrap_or_default();
+    let runtime_probe = probe_local_runtime();
 
     let detected_total_ram_mb = native.total_ram_mb.unwrap_or(os_total_ram_mb);
     let (total_ram_mb, available_ram_mb, ram_overridden) = match override_ram_gb {
@@ -314,12 +352,80 @@ pub fn detect_hardware_profile(
     let total_disk_mb = native.total_disk_mb.unwrap_or(os_total_disk_mb);
     let soc_or_cpu = native
         .soc_name
+        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(os_cpu);
-    let recommended_accelerator = native
-        .accelerator
+
+    let has_hexagon_rpc = native.has_hexagon_rpc.unwrap_or(false);
+    let has_hexagon_skels = native.has_hexagon_skels.unwrap_or(false);
+    let hexagon_adsp_path_configured = native.hexagon_adsp_path_configured.unwrap_or(false);
+
+    let (os_npu_detected, os_npu_name) = probe_os_npu_hardware(&soc_or_cpu);
+    let npu_detected = native
+        .npu_detected
+        .unwrap_or(os_npu_detected || has_hexagon_rpc || runtime_probe.npu_available);
+    let npu_vendor_or_name = native
+        .npu_name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(default_accelerator_for_target);
+        .or(os_npu_name)
+        .or_else(|| {
+            if runtime_probe.npu_available {
+                runtime_probe.recommended_device_name.clone()
+            } else {
+                None
+            }
+        });
+    let npu_runtime_ready = runtime_probe.npu_available;
+
+    let recommended_accelerator = if runtime_probe.npu_available {
+        let lower = runtime_probe.recommended_backend.to_ascii_lowercase();
+        if lower.contains("htp") || lower.contains("hexagon") {
+            "hexagon_npu".to_string()
+        } else {
+            "npu".to_string()
+        }
+    } else if runtime_probe.gpu_available {
+        runtime_probe.recommended_backend.to_ascii_lowercase()
+    } else {
+        "cpu_fallback".to_string()
+    };
+
+    let active_inference_backend = if let Some(ref active) = runtime_probe.active_backend {
+        if active.is_using_npu {
+            format!(
+                "NPU: {} ({} layers)",
+                active.device_name, active.offloaded_layers
+            )
+        } else if active.is_using_gpu {
+            format!(
+                "GPU: {} ({} layers)",
+                active.device_name, active.offloaded_layers
+            )
+        } else {
+            format!("CPU ({}, 0 layers offloaded)", active.device_name)
+        }
+    } else if runtime_probe.npu_available {
+        format!(
+            "NPU Ready: {} (awaiting model load)",
+            runtime_probe
+                .recommended_device_name
+                .as_deref()
+                .unwrap_or(&runtime_probe.recommended_backend)
+        )
+    } else if runtime_probe.gpu_available {
+        format!(
+            "GPU Ready: {} (awaiting model load)",
+            runtime_probe
+                .recommended_device_name
+                .as_deref()
+                .unwrap_or(&runtime_probe.recommended_backend)
+        )
+    } else if runtime_probe.local_llama_compiled {
+        "CPU Only (0 layers offloaded — no NPU/GPU backend compiled)".to_string()
+    } else {
+        "Local LLM Unavailable".to_string()
+    };
+
     let low_memory_device = native
         .low_memory_device
         .unwrap_or_else(|| total_ram_mb > 0 && total_ram_mb < 5_300);
@@ -342,6 +448,98 @@ pub fn detect_hardware_profile(
         low_memory_device,
         detected_tier_id,
         ram_overridden,
+        npu_detected,
+        npu_vendor_or_name,
+        npu_runtime_ready,
+        has_hexagon_rpc,
+        has_hexagon_skels,
+        hexagon_adsp_path_configured,
+        active_inference_backend,
+        runtime_probe,
+    }
+}
+
+/// Builds a concise, verifiable diagnostics report answering whether the app is actively
+/// using the NPU, GPU, or falling back to CPU—and what is needed if NPU hardware is idle.
+pub fn build_local_runtime_diagnostics(
+    hardware: HardwareProfile,
+    configured_preference: LocalAcceleratorPreference,
+    configured_gpu_layers: Option<u32>,
+) -> LocalRuntimeDiagnostics {
+    let is_npu_hardware_detected = hardware.npu_detected;
+    let is_npu_runtime_ready = hardware.npu_runtime_ready;
+
+    let (is_using_npu, is_using_gpu) = match &hardware.runtime_probe.active_backend {
+        Some(active) => (active.is_using_npu, active.is_using_gpu),
+        None => (
+            is_npu_runtime_ready
+                && configured_preference != LocalAcceleratorPreference::Cpu
+                && configured_preference != LocalAcceleratorPreference::Gpu
+                && configured_gpu_layers != Some(0),
+            !is_npu_runtime_ready
+                && hardware.runtime_probe.gpu_available
+                && configured_preference != LocalAcceleratorPreference::Cpu
+                && configured_gpu_layers != Some(0),
+        ),
+    };
+
+    let (summary, next_steps) = if is_using_npu {
+        (
+            format!(
+                "Verified: NPU acceleration is active ({}).",
+                hardware.active_inference_backend
+            ),
+            None,
+        )
+    } else if is_npu_hardware_detected && !is_npu_runtime_ready {
+        let npu_label = hardware
+            .npu_vendor_or_name
+            .as_deref()
+            .unwrap_or("Hardware NPU");
+        let steps = if hardware.platform == "android" {
+            if !hardware.has_hexagon_skels {
+                "Qualcomm Hexagon NPU hardware is present, but this APK does not bundle the ggml-hexagon HTP backend/skels (libggml-htp-v*.so). Build the Android APK with scripts/build-android-npu.ps1 (requires Qualcomm Hexagon SDK HEXAGON_SDK_ROOT for NPU and/or VULKAN_SDK for Adreno GPU)."
+            } else {
+                "Hexagon skels are bundled, but ggml-hexagon did not register an HTP device at runtime. Verify AndroidManifest.xml includes <uses-native-library android:name=\"libcdsprpc.so\" android:required=\"false\" /> and ADSP_LIBRARY_PATH is set."
+            }
+        } else {
+            "NPU hardware was detected, but this build was compiled without a matching ggml NPU backend (e.g., GGML_HEXAGON=ON or GGML_OPENVINO=ON)."
+        };
+        (
+            format!(
+                "Not using NPU: {npu_label} detected, but active runtime is {}.",
+                hardware.active_inference_backend
+            ),
+            Some(steps.to_string()),
+        )
+    } else if is_using_gpu {
+        (
+            format!(
+                "Using GPU offload ({}); no NPU backend active.",
+                hardware.active_inference_backend
+            ),
+            None,
+        )
+    } else {
+        (
+            format!(
+                "Running on CPU ({}).",
+                hardware.active_inference_backend
+            ),
+            Some(hardware.runtime_probe.diagnostic_note.clone()),
+        )
+    };
+
+    LocalRuntimeDiagnostics {
+        configured_preference,
+        configured_gpu_layers,
+        hardware,
+        is_npu_hardware_detected,
+        is_npu_runtime_ready,
+        is_using_npu,
+        is_using_gpu,
+        summary,
+        next_steps,
     }
 }
 
@@ -447,28 +645,40 @@ pub fn build_hardware_recommendation_report(
     })
 }
 
-fn default_accelerator_for_target() -> String {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        "metal".to_string()
-    }
+fn probe_os_npu_hardware(soc_or_cpu: &str) -> (bool, Option<String>) {
+    let lower = soc_or_cpu.to_ascii_lowercase();
     #[cfg(target_os = "android")]
     {
-        "vulkan".to_string()
+        let has_cdsp = Path::new("/vendor/lib64/libcdsprpc.so").exists()
+            || Path::new("/system/vendor/lib64/libcdsprpc.so").exists()
+            || Path::new("/odm/lib64/libcdsprpc.so").exists();
+        if has_cdsp
+            || lower.contains("qualcomm")
+            || lower.contains("snapdragon")
+            || lower.contains("qti")
+            || lower.contains("qcom")
+            || lower.contains("sm8")
+            || lower.contains("sm7")
+        {
+            return (true, Some(format!("Qualcomm Hexagon NPU ({soc_or_cpu})")));
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        if std::env::consts::ARCH == "aarch64" {
+            return (true, Some("Apple Neural Engine".to_string()));
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        "vulkan".to_string()
+        if std::env::consts::ARCH == "aarch64"
+            || lower.contains("snapdragon")
+            || lower.contains("qualcomm")
+        {
+            return (true, Some("Qualcomm Hexagon NPU (Windows ARM64)".to_string()));
+        }
     }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-        target_os = "windows"
-    )))]
-    {
-        "cpu_fallback".to_string()
-    }
+    (false, None)
 }
 
 // ============================================================================

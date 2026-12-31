@@ -32,11 +32,6 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
     signingConfigs {
         if (keystoreProperties.containsKey("storeFile")) {
             create("release") {
@@ -83,6 +78,16 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+    packaging {
+        jniLibs {
+            // FastRPC (`libcdsprpc.so`) loads Hexagon HTP DSP skels (`libggml-htp-v*.so`)
+            // from filesystem paths listed in `ADSP_LIBRARY_PATH` (`applicationInfo.nativeLibraryDir`).
+            // Legacy extraction guarantees `.so` files exist on disk in `nativeLibraryDir` on Android 10+.
+            useLegacyPackaging = true
+            // Hexagon DSP skels are EM_HEXAGON ELFs and must not be stripped by ARM64 llvm-strip.
+            keepDebugSymbols.add("**/libggml-htp-*.so")
+        }
     }
 }
 

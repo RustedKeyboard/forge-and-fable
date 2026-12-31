@@ -74,6 +74,7 @@ pub fn run() {
             commands::export_campaign_bundle_cmd,
             commands::import_campaign_bundle_cmd,
             commands::get_hardware_profile_and_models,
+            commands::get_local_runtime_diagnostics,
             commands::download_mobile_model,
             commands::cancel_model_download,
             commands::delete_mobile_model,
@@ -1040,9 +1041,18 @@ mod tests {
                     free_disk_mb: Some(24_000),
                     total_disk_mb: Some(128_000),
                     soc_name: Some("Qualcomm Snapdragon 8 Gen 3".to_string()),
+                    soc_manufacturer: Some("Qualcomm".to_string()),
+                    soc_model: Some("SM8650".to_string()),
                     accelerator: Some("vulkan".to_string()),
                     os_version: Some("Android 15 (API 35)".to_string()),
                     low_memory_device: Some(false),
+                    npu_detected: Some(true),
+                    npu_name: Some("Qualcomm Hexagon NPU (SM8650)".to_string()),
+                    has_vulkan: Some(true),
+                    has_hexagon_rpc: Some(true),
+                    has_hexagon_skels: Some(false),
+                    hexagon_adsp_path_configured: Some(true),
+                    native_library_dir: Some("/data/app/com.forgeandfable.app/lib/arm64".to_string()),
                 }))
             }
             fn set_download_guard(&self, state: &MobileDownloadGuardState) -> Result<(), AppError> {
@@ -1089,6 +1099,24 @@ mod tests {
             total_bytes: Some(1000),
         });
         assert_eq!(*mock.guard_events.lock().unwrap(), vec![true]);
+
+        // Diagnostics accurately separate detected Qualcomm NPU hardware from compiled runtime.
+        let (state, dir) = temp_state("npu_diag");
+        state.mobile_bridge.attach_bridge(mock).unwrap();
+        let diag = crate::commands::perform_get_local_runtime_diagnostics(&state)
+            .expect("local runtime diagnostics");
+        assert!(diag.is_npu_hardware_detected);
+        assert!(diag.hardware.has_hexagon_rpc);
+        assert!(!diag.hardware.has_hexagon_skels);
+        assert_eq!(
+            diag.hardware.npu_vendor_or_name.as_deref(),
+            Some("Qualcomm Hexagon NPU (SM8650)")
+        );
+        if !diag.is_npu_runtime_ready {
+            assert!(!diag.is_using_npu);
+            assert!(diag.summary.contains("Not using NPU"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

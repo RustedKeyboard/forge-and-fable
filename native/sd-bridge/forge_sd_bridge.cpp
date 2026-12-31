@@ -64,13 +64,28 @@ FORGE_SD_API const char* forge_sd_backend_info(void) {
             info += commit;
             info += ")";
         }
-#if defined(SD_USE_VULKAN)
-        info += " [vulkan+cpu]";
-#elif defined(SD_USE_METAL)
-        info += " [metal+cpu]";
-#else
-        info += " [cpu]";
+        std::string backends;
+#if defined(GGML_USE_HEXAGON)
+        if (!backends.empty()) backends += "+";
+        backends += "hexagon";
 #endif
+#if defined(SD_USE_VULKAN)
+        if (!backends.empty()) backends += "+";
+        backends += "vulkan";
+#endif
+#if defined(SD_USE_OPENCL)
+        if (!backends.empty()) backends += "+";
+        backends += "opencl";
+#endif
+#if defined(SD_USE_METAL)
+        if (!backends.empty()) backends += "+";
+        backends += "metal";
+#endif
+        if (!backends.empty()) {
+            info += " [" + backends + "+cpu]";
+        } else {
+            info += " [cpu]";
+        }
     }
     return info.c_str();
 }

@@ -119,9 +119,17 @@ class ForgeFableMobilePlugin: Plugin {
       "freeDiskMb": freeDiskMb,
       "totalDiskMb": totalDiskMb,
       "socName": "Apple Silicon (\(machine))",
+      "socManufacturer": "Apple",
+      "socModel": machine,
       "accelerator": "metal",
       "osVersion": "iOS \(UIDevice.current.systemVersion)",
       "lowMemoryDevice": totalRamMb < 6144,
+      "npuDetected": true,
+      "npuName": "Apple Neural Engine",
+      "hasVulkan": false,
+      "hasHexagonRpc": false,
+      "hasHexagonSkels": false,
+      "hexagonAdspPathConfigured": false,
     ])
   }
 

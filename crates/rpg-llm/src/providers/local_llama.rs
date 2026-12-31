@@ -1,5 +1,5 @@
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7,20 +7,26 @@ use async_trait::async_trait;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::logit_bias::LlamaLogitBias;
+use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDevice, LlamaBackendDeviceType};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
 use crate::provider::{LlmProvider, TokenSink};
 use crate::stream_parser::find_state_json_start;
 use crate::types::{
-    CancellationToken, ChatMessage, ChatRole, CompletionRequest, CompletionResponse, UsageStats,
+    ActiveLocalBackendStatus, CancellationToken, ChatMessage, ChatRole, CompletionRequest,
+    CompletionResponse, LocalAcceleratorPreference, LocalRuntimeProbe, RuntimeBackendDevice,
+    RuntimeDeviceKind, UsageStats,
 };
 
 const DEFAULT_LOCAL_TIMEOUT_SECS: u64 = 180;
+/// Default layer count offloaded when an NPU or GPU backend is detected (`llama.cpp` clamps to
+/// total model layers, so `999` cleanly offloads all layers).
+pub const DEFAULT_AUTO_OFFLOAD_LAYERS: u32 = 999;
 /// Hard ceiling on tokens spent inside an unexpected thought block before force-closing it.
 const MAX_LOCAL_THOUGHT_TOKENS: u32 = 96;
 
@@ -70,7 +76,12 @@ pub struct LocalLlamaCppConfig {
     pub model_path: PathBuf,
     pub model_name: String,
     pub context_size: u32,
-    pub gpu_layers: u32,
+    /// `None` = automatically offload all layers when an NPU or GPU backend is available,
+    /// or `0` on CPU-only builds. `Some(0)` forces CPU-only execution.
+    #[serde(default)]
+    pub gpu_layers: Option<u32>,
+    #[serde(default)]
+    pub accelerator_preference: LocalAcceleratorPreference,
     pub threads: Option<u32>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
@@ -87,7 +98,8 @@ impl LocalLlamaCppConfig {
             model_path: model_path.into(),
             model_name: model_name.into(),
             context_size: default_ctx,
-            gpu_layers: 0,
+            gpu_layers: None,
+            accelerator_preference: LocalAcceleratorPreference::Auto,
             threads: None,
             timeout_secs: DEFAULT_LOCAL_TIMEOUT_SECS,
         }
@@ -99,7 +111,20 @@ impl LocalLlamaCppConfig {
     }
 
     pub fn with_gpu_layers(mut self, gpu_layers: u32) -> Self {
+        self.gpu_layers = Some(gpu_layers);
+        self
+    }
+
+    pub fn with_gpu_layers_opt(mut self, gpu_layers: Option<u32>) -> Self {
         self.gpu_layers = gpu_layers;
+        self
+    }
+
+    pub fn with_accelerator_preference(
+        mut self,
+        preference: LocalAcceleratorPreference,
+    ) -> Self {
+        self.accelerator_preference = preference;
         self
     }
 
@@ -141,17 +166,296 @@ impl LocalLlamaCppConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModelCacheKey {
     model_path: PathBuf,
-    gpu_layers: u32,
+    gpu_layers: Option<u32>,
+    accelerator_preference: LocalAcceleratorPreference,
 }
 
 struct CachedLlamaModel {
     key: ModelCacheKey,
     model: Arc<LlamaModel>,
+    active_status: ActiveLocalBackendStatus,
 }
 
 static LLAMA_BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
 static MODEL_CACHE: OnceLock<Mutex<Option<CachedLlamaModel>>> = OnceLock::new();
 static INFERENCE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_ACTIVE_BACKEND: OnceLock<Mutex<Option<ActiveLocalBackendStatus>>> = OnceLock::new();
+
+fn last_active_backend_cell() -> &'static Mutex<Option<ActiveLocalBackendStatus>> {
+    LAST_ACTIVE_BACKEND.get_or_init(|| Mutex::new(None))
+}
+
+fn record_active_backend(status: ActiveLocalBackendStatus) {
+    if let Ok(mut guard) = last_active_backend_cell().lock() {
+        *guard = Some(status);
+    }
+}
+
+/// Returns the verified backend status of the most recently loaded local GGUF model, if any.
+pub fn last_active_local_backend() -> Option<ActiveLocalBackendStatus> {
+    last_active_backend_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// Classifies a `ggml` device into NPU, GPU, IntegratedGpu, Accelerator, CPU, or Unknown.
+/// Note: `ggml-hexagon` (Qualcomm Snapdragon HTP NPU) reports `GGML_BACKEND_DEVICE_TYPE_GPU`
+/// upstream in llama.cpp, so we detect Hexagon/HTP/QNN/OpenVINO-NPU/NNAPI by name & backend.
+pub(crate) fn classify_backend_device(
+    backend: &str,
+    name: &str,
+    description: &str,
+    raw_type: LlamaBackendDeviceType,
+) -> RuntimeDeviceKind {
+    let combined = format!("{backend} {name} {description}").to_ascii_lowercase();
+    let is_npu_signature = combined.contains("hexagon")
+        || combined.contains("htp")
+        || combined.contains("qnn")
+        || combined.contains("npu")
+        || combined.contains("nnapi")
+        || combined.contains("cdsp")
+        || combined.contains("ethos")
+        || combined.contains("ane");
+
+    if is_npu_signature {
+        return RuntimeDeviceKind::Npu;
+    }
+
+    match raw_type {
+        LlamaBackendDeviceType::Cpu => RuntimeDeviceKind::Cpu,
+        LlamaBackendDeviceType::Accelerator => RuntimeDeviceKind::Accelerator,
+        LlamaBackendDeviceType::Gpu => RuntimeDeviceKind::Gpu,
+        LlamaBackendDeviceType::IntegratedGpu => RuntimeDeviceKind::IntegratedGpu,
+        LlamaBackendDeviceType::Unknown => RuntimeDeviceKind::Unknown,
+    }
+}
+
+fn convert_backend_device(dev: LlamaBackendDevice) -> RuntimeBackendDevice {
+    let device_kind =
+        classify_backend_device(&dev.backend, &dev.name, &dev.description, dev.device_type);
+    RuntimeBackendDevice {
+        index: dev.index,
+        name: dev.name,
+        description: dev.description,
+        backend: dev.backend,
+        device_kind,
+        memory_total_mb: (dev.memory_total / (1024 * 1024)) as u64,
+        memory_free_mb: (dev.memory_free / (1024 * 1024)) as u64,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExecutionAttempt {
+    pub device_index: Option<usize>,
+    pub device_name: String,
+    pub backend: String,
+    pub device_kind: RuntimeDeviceKind,
+    pub gpu_layers: u32,
+    pub fallback_reason: Option<String>,
+}
+
+/// Builds an ordered execution plan (`primary -> fallback -> cpu`) from the user's
+/// preference, optional layer override, and enumerated `ggml` runtime devices.
+pub(crate) fn resolve_execution_attempts(
+    preference: LocalAcceleratorPreference,
+    requested_gpu_layers: Option<u32>,
+    devices: &[RuntimeBackendDevice],
+) -> Vec<ExecutionAttempt> {
+    let cpu_device = devices
+        .iter()
+        .find(|d| d.device_kind == RuntimeDeviceKind::Cpu);
+    let cpu_attempt = |reason: Option<String>| ExecutionAttempt {
+        device_index: None,
+        device_name: cpu_device
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "CPU".to_string()),
+        backend: cpu_device
+            .map(|d| d.backend.clone())
+            .unwrap_or_else(|| "CPU".to_string()),
+        device_kind: RuntimeDeviceKind::Cpu,
+        gpu_layers: 0,
+        fallback_reason: reason,
+    };
+
+    if preference == LocalAcceleratorPreference::Cpu {
+        return vec![cpu_attempt(Some(
+            "CPU-only mode selected in Settings".to_string(),
+        ))];
+    }
+    if requested_gpu_layers == Some(0) {
+        return vec![cpu_attempt(Some(
+            "Offload layers explicitly set to 0".to_string(),
+        ))];
+    }
+
+    let offload_layers = requested_gpu_layers.unwrap_or(DEFAULT_AUTO_OFFLOAD_LAYERS);
+    let npu_dev = devices.iter().find(|d| d.device_kind.is_npu_tier());
+    let gpu_dev = devices.iter().find(|d| d.device_kind.is_gpu_tier());
+
+    let to_attempt = |dev: &RuntimeBackendDevice, reason: Option<String>| ExecutionAttempt {
+        device_index: Some(dev.index),
+        device_name: if dev.description.trim().is_empty() {
+            dev.name.clone()
+        } else {
+            format!("{} ({})", dev.name, dev.description.trim())
+        },
+        backend: dev.backend.clone(),
+        device_kind: dev.device_kind,
+        gpu_layers: offload_layers,
+        fallback_reason: reason,
+    };
+
+    let mut attempts = Vec::new();
+    match preference {
+        LocalAcceleratorPreference::Auto => {
+            if let Some(npu) = npu_dev {
+                attempts.push(to_attempt(npu, None));
+            }
+            if let Some(gpu) = gpu_dev {
+                attempts.push(to_attempt(gpu, None));
+            }
+            let cpu_reason = if attempts.is_empty() {
+                Some(
+                    "No NPU or GPU ggml backend is active in this binary; running on CPU"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            attempts.push(cpu_attempt(cpu_reason));
+        }
+        LocalAcceleratorPreference::Npu => {
+            if let Some(npu) = npu_dev {
+                attempts.push(to_attempt(npu, None));
+                if let Some(gpu) = gpu_dev {
+                    attempts.push(to_attempt(
+                        gpu,
+                        Some("NPU model load failed; fell back to GPU".to_string()),
+                    ));
+                }
+                attempts.push(cpu_attempt(Some(
+                    "NPU offload failed; fell back to CPU".to_string(),
+                )));
+            } else if let Some(gpu) = gpu_dev {
+                attempts.push(to_attempt(
+                    gpu,
+                    Some(format!(
+                        "No NPU ggml backend detected in this binary; fell back to GPU ({})",
+                        gpu.backend
+                    )),
+                ));
+                attempts.push(cpu_attempt(Some(
+                    "No NPU backend detected and GPU load failed; fell back to CPU".to_string(),
+                )));
+            } else {
+                attempts.push(cpu_attempt(Some(
+                    "NPU requested, but this binary has no Hexagon/NPU or GPU ggml backend compiled in; running on CPU"
+                        .to_string(),
+                )));
+            }
+        }
+        LocalAcceleratorPreference::Gpu => {
+            if let Some(gpu) = gpu_dev {
+                attempts.push(to_attempt(gpu, None));
+                attempts.push(cpu_attempt(Some(
+                    "GPU model load failed; fell back to CPU".to_string(),
+                )));
+            } else {
+                attempts.push(cpu_attempt(Some(
+                    "GPU requested, but no Vulkan/OpenCL/Metal/CUDA ggml backend is compiled in; running on CPU"
+                        .to_string(),
+                )));
+            }
+        }
+        LocalAcceleratorPreference::Cpu => unreachable!(),
+    }
+
+    attempts
+}
+
+/// Probes the live `llama.cpp` runtime for compiled-in & active NPU/GPU/CPU `ggml` devices.
+pub fn probe_local_llama_runtime() -> LocalRuntimeProbe {
+    let backend = match global_backend() {
+        Ok(b) => b,
+        Err(err) => return LocalRuntimeProbe::unavailable(err.to_string()),
+    };
+
+    let devices: Vec<RuntimeBackendDevice> = list_llama_ggml_backend_devices()
+        .into_iter()
+        .map(convert_backend_device)
+        .collect();
+
+    let mut compiled_backends = Vec::new();
+    for dev in &devices {
+        if !dev.backend.trim().is_empty() && !compiled_backends.contains(&dev.backend) {
+            compiled_backends.push(dev.backend.clone());
+        }
+    }
+
+    let supports_gpu_offload = backend.supports_gpu_offload();
+    let npu_dev = devices.iter().find(|d| d.device_kind.is_npu_tier());
+    let gpu_dev = devices.iter().find(|d| d.device_kind.is_gpu_tier());
+    let npu_available = npu_dev.is_some();
+    let gpu_available = gpu_dev.is_some();
+
+    let (recommended_device_name, recommended_backend, diagnostic_note) = if let Some(npu) = npu_dev
+    {
+        (
+            Some(if npu.description.trim().is_empty() {
+                npu.name.clone()
+            } else {
+                format!("{} ({})", npu.name, npu.description.trim())
+            }),
+            npu.backend.clone(),
+            format!(
+                "NPU acceleration ready via {} ({}). Auto mode will offload GGUF layers to NPU first.",
+                npu.backend, npu.name
+            ),
+        )
+    } else if let Some(gpu) = gpu_dev {
+        (
+            Some(if gpu.description.trim().is_empty() {
+                gpu.name.clone()
+            } else {
+                format!("{} ({})", gpu.name, gpu.description.trim())
+            }),
+            gpu.backend.clone(),
+            format!(
+                "GPU acceleration ready via {} ({}). No NPU ggml backend (e.g. Hexagon HTP) is active in this build.",
+                gpu.backend, gpu.name
+            ),
+        )
+    } else {
+        (
+            devices
+                .iter()
+                .find(|d| d.device_kind == RuntimeDeviceKind::Cpu)
+                .map(|d| d.name.clone()),
+            "CPU".to_string(),
+            if cfg!(target_os = "android") {
+                "Running CPU-only llama.cpp (0 layers offloaded). Rebuild Android with scripts/build-android-npu.ps1 (GGML_HEXAGON=ON for Qualcomm Snapdragon NPU and/or --features local-llama-vulkan for Adreno/Mali GPU)."
+                    .to_string()
+            } else {
+                "Running CPU-only llama.cpp (0 layers offloaded). Rebuild with --features local-llama-vulkan / local-llama-cuda / local-llama-metal or GGML_OPENVINO=ON to enable hardware offload."
+                    .to_string()
+            },
+        )
+    };
+
+    LocalRuntimeProbe {
+        local_llama_compiled: true,
+        compiled_backends,
+        supports_gpu_offload,
+        npu_available,
+        gpu_available,
+        devices,
+        recommended_device_name,
+        recommended_backend,
+        active_backend: last_active_local_backend(),
+        diagnostic_note,
+    }
+}
 
 fn global_backend() -> Result<&'static LlamaBackend, LlmError> {
     let res = LLAMA_BACKEND.get_or_init(|| {
@@ -211,13 +515,16 @@ pub fn clear_cached_local_model() {
     if let Ok(mut guard) = model_cache().lock() {
         *guard = None;
     }
+    if let Ok(mut guard) = last_active_backend_cell().lock() {
+        *guard = None;
+    }
 }
 
 fn load_or_get_cached_model(
     backend: &LlamaBackend,
-    model_path: &Path,
-    gpu_layers: u32,
+    config: &LocalLlamaCppConfig,
 ) -> Result<Arc<LlamaModel>, LlmError> {
+    let model_path = &config.model_path;
     if !model_path.exists() {
         return Err(LlmError::ProviderUnavailable(format!(
             "local GGUF model file not found at '{}'",
@@ -227,7 +534,8 @@ fn load_or_get_cached_model(
 
     let key = ModelCacheKey {
         model_path: model_path.to_path_buf(),
-        gpu_layers,
+        gpu_layers: config.gpu_layers,
+        accelerator_preference: config.accelerator_preference,
     };
 
     {
@@ -236,6 +544,7 @@ fn load_or_get_cached_model(
         })?;
         if let Some(ref cached) = *guard {
             if cached.key == key {
+                record_active_backend(cached.active_status.clone());
                 return Ok(Arc::clone(&cached.model));
             }
         }
@@ -250,17 +559,84 @@ fn load_or_get_cached_model(
         *guard = None;
     }
 
-    let params = LlamaModelParams::default()
-        .with_n_gpu_layers(gpu_layers)
-        .with_use_mmap(true)
-        .with_use_mlock(false);
+    let devices: Vec<RuntimeBackendDevice> = list_llama_ggml_backend_devices()
+        .into_iter()
+        .map(convert_backend_device)
+        .collect();
+    let attempts =
+        resolve_execution_attempts(config.accelerator_preference, config.gpu_layers, &devices);
 
-    let model = LlamaModel::load_from_file(backend, model_path, &params).map_err(|e| {
+    let mut prior_failure: Option<String> = None;
+    let mut loaded_pair: Option<(LlamaModel, ActiveLocalBackendStatus)> = None;
+
+    for attempt in attempts {
+        let mut params = LlamaModelParams::default()
+            .with_n_gpu_layers(attempt.gpu_layers)
+            .with_use_mmap(true)
+            .with_use_mlock(false);
+
+        if let Some(dev_idx) = attempt.device_index {
+            params = params.with_split_mode(LlamaSplitMode::None);
+            match params.with_devices(&[dev_idx]) {
+                Ok(p) => params = p,
+                Err(e) => {
+                    prior_failure = Some(format!(
+                        "failed to select {} device #{dev_idx}: {e}",
+                        attempt.backend
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        match LlamaModel::load_from_file(backend, model_path, &params) {
+            Ok(model) => {
+                let effective_layers = if attempt.gpu_layers > 0 {
+                    attempt.gpu_layers.min(model.n_layer())
+                } else {
+                    0
+                };
+                let is_using_npu =
+                    effective_layers > 0 && attempt.device_kind.is_npu_tier();
+                let is_using_gpu =
+                    effective_layers > 0 && attempt.device_kind.is_gpu_tier();
+                let fallback_reason = match (prior_failure.take(), attempt.fallback_reason) {
+                    (Some(err), Some(note)) => Some(format!("{note} ({err})")),
+                    (Some(err), None) => Some(err),
+                    (None, note) => note,
+                };
+                let status = ActiveLocalBackendStatus {
+                    model_name: config.model_name.clone(),
+                    device_index: attempt.device_index,
+                    device_name: attempt.device_name,
+                    backend: attempt.backend,
+                    device_kind: attempt.device_kind,
+                    offloaded_layers: effective_layers,
+                    is_using_npu,
+                    is_using_gpu,
+                    fallback_reason,
+                };
+                loaded_pair = Some((model, status));
+                break;
+            }
+            Err(e) => {
+                prior_failure = Some(format!(
+                    "{} ({}) load failed: {e}",
+                    attempt.backend, attempt.device_name
+                ));
+            }
+        }
+    }
+
+    let (model, active_status) = loaded_pair.ok_or_else(|| {
         LlmError::ProviderUnavailable(format!(
-            "failed to load local GGUF model '{}': {e}",
-            model_path.display()
+            "failed to load local GGUF model '{}': {}",
+            model_path.display(),
+            prior_failure.unwrap_or_else(|| "no viable backend attempts".to_string())
         ))
     })?;
+
+    record_active_backend(active_status.clone());
     let model = Arc::new(model);
 
     {
@@ -270,6 +646,7 @@ fn load_or_get_cached_model(
         *guard = Some(CachedLlamaModel {
             key,
             model: Arc::clone(&model),
+            active_status,
         });
     }
 
@@ -679,7 +1056,7 @@ fn run_blocking_inference(
     }
 
     let backend = global_backend()?;
-    let model = load_or_get_cached_model(backend, &config.model_path, config.gpu_layers)?;
+    let model = load_or_get_cached_model(backend, config)?;
 
     if cancel.is_cancelled() {
         return Err(LlmError::Cancelled {
@@ -1081,5 +1458,101 @@ mod tests {
             (false, None)
         );
         assert_eq!(tracker.observe_piece("}"), (true, None));
+    }
+
+    fn mock_devices_npu_gpu_cpu() -> Vec<RuntimeBackendDevice> {
+        vec![
+            RuntimeBackendDevice {
+                index: 0,
+                name: "HTP0".to_string(),
+                description: "Qualcomm Hexagon NPU v79".to_string(),
+                backend: "HTP0".to_string(),
+                device_kind: classify_backend_device(
+                    "HTP0",
+                    "HTP0",
+                    "Qualcomm Hexagon NPU v79",
+                    LlamaBackendDeviceType::Gpu,
+                ),
+                memory_total_mb: 8192,
+                memory_free_mb: 6144,
+            },
+            RuntimeBackendDevice {
+                index: 1,
+                name: "Vulkan0".to_string(),
+                description: "Adreno (TM) 830".to_string(),
+                backend: "Vulkan".to_string(),
+                device_kind: classify_backend_device(
+                    "Vulkan",
+                    "Vulkan0",
+                    "Adreno (TM) 830",
+                    LlamaBackendDeviceType::Gpu,
+                ),
+                memory_total_mb: 8192,
+                memory_free_mb: 6144,
+            },
+            RuntimeBackendDevice {
+                index: 2,
+                name: "CPU".to_string(),
+                description: "ARM64".to_string(),
+                backend: "CPU".to_string(),
+                device_kind: classify_backend_device(
+                    "CPU",
+                    "CPU",
+                    "ARM64",
+                    LlamaBackendDeviceType::Cpu,
+                ),
+                memory_total_mb: 12288,
+                memory_free_mb: 6144,
+            },
+        ]
+    }
+
+    #[test]
+    fn hexagon_htp_device_classifies_as_npu_even_when_ggml_reports_gpu_type() {
+        let devs = mock_devices_npu_gpu_cpu();
+        assert_eq!(devs[0].device_kind, RuntimeDeviceKind::Npu);
+        assert_eq!(devs[1].device_kind, RuntimeDeviceKind::Gpu);
+        assert_eq!(devs[2].device_kind, RuntimeDeviceKind::Cpu);
+    }
+
+    #[test]
+    fn auto_preference_prioritizes_npu_then_gpu_then_cpu() {
+        let devs = mock_devices_npu_gpu_cpu();
+        let attempts = resolve_execution_attempts(LocalAcceleratorPreference::Auto, None, &devs);
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].device_index, Some(0));
+        assert_eq!(attempts[0].device_kind, RuntimeDeviceKind::Npu);
+        assert_eq!(attempts[0].gpu_layers, DEFAULT_AUTO_OFFLOAD_LAYERS);
+        assert_eq!(attempts[1].device_index, Some(1));
+        assert_eq!(attempts[1].device_kind, RuntimeDeviceKind::Gpu);
+        assert_eq!(attempts[2].device_index, None);
+        assert_eq!(attempts[2].gpu_layers, 0);
+    }
+
+    #[test]
+    fn npu_preference_records_fallback_reason_when_only_cpu_compiled() {
+        let cpu_only = vec![mock_devices_npu_gpu_cpu()[2].clone()];
+        let attempts = resolve_execution_attempts(LocalAcceleratorPreference::Npu, None, &cpu_only);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].device_kind, RuntimeDeviceKind::Cpu);
+        assert_eq!(attempts[0].gpu_layers, 0);
+        assert!(attempts[0].fallback_reason.is_some());
+    }
+
+    #[test]
+    fn cpu_preference_forces_zero_offload_layers_even_with_npu_present() {
+        let devs = mock_devices_npu_gpu_cpu();
+        let attempts = resolve_execution_attempts(LocalAcceleratorPreference::Cpu, Some(99), &devs);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].device_index, None);
+        assert_eq!(attempts[0].gpu_layers, 0);
+    }
+
+    #[test]
+    fn probe_local_llama_runtime_enumerates_live_backend_devices() {
+        let probe = probe_local_llama_runtime();
+        assert!(probe.local_llama_compiled);
+        assert!(!probe.devices.is_empty());
+        assert!(!probe.diagnostic_note.is_empty());
     }
 }

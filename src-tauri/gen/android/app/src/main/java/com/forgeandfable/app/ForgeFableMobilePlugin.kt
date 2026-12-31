@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.StatFs
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.system.Os
 import android.util.Base64
 import android.view.WindowManager
 import app.tauri.annotation.Command
@@ -16,6 +17,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -62,6 +64,59 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
     private val keyAlias = "forge_and_fable_secret_master_key_v1"
     private val prefsName = "forge_and_fable_encrypted_secrets"
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var adspLibraryPathConfigured: Boolean = false
+
+    init {
+        // Configure ADSP_LIBRARY_PATH eagerly before Rust/llama.cpp initializes ggml-hexagon
+        // so Qualcomm FastRPC (libcdsprpc.so) can resolve bundled libggml-htp-v*.so skels.
+        adspLibraryPathConfigured = configureHexagonAdspLibraryPath()
+    }
+
+    private fun configureHexagonAdspLibraryPath(): Boolean {
+        val nativeDir = activity.applicationInfo?.nativeLibraryDir.orEmpty()
+        val searchPaths = listOf(
+            nativeDir,
+            "/vendor/lib/rfsa/adsp",
+            "/vendor/dsp/cdsp",
+            "/system/lib/rfsa/adsp",
+            "/system/vendor/lib/rfsa/adsp",
+            "/dsp",
+        ).filter { it.isNotBlank() }.distinct().joinToString(";")
+        return try {
+            Os.setenv("ADSP_LIBRARY_PATH", searchPaths, true)
+            Os.setenv("DSP_LIBRARY_PATH", searchPaths, true)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun probeHexagonRpcAvailable(): Boolean {
+        val knownPaths = listOf(
+            "/vendor/lib64/libcdsprpc.so",
+            "/system/vendor/lib64/libcdsprpc.so",
+            "/odm/lib64/libcdsprpc.so",
+        )
+        if (knownPaths.any { File(it).exists() }) {
+            return true
+        }
+        return try {
+            System.loadLibrary("cdsprpc")
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun probeBundledHexagonSkels(nativeDir: String): Boolean {
+        if (nativeDir.isBlank()) return false
+        val dir = File(nativeDir)
+        if (!dir.isDirectory) return false
+        val files = dir.listFiles() ?: return false
+        return files.any { f ->
+            f.isFile && f.name.startsWith("libggml-htp-v") && f.name.endsWith(".so")
+        }
+    }
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -130,6 +185,10 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
 
     @Command
     fun getDeviceHardwareInfo(invoke: Invoke) {
+        if (!adspLibraryPathConfigured) {
+            adspLibraryPathConfigured = configureHexagonAdspLibraryPath()
+        }
+
         val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
@@ -138,14 +197,59 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
         val freeMb = stat.availableBytes / (1024L * 1024L)
         val totalDiskMb = stat.totalBytes / (1024L * 1024L)
 
-        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Build.SOC_MODEL.isNotBlank()) {
-            "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}".trim()
+        val socManufacturer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MANUFACTURER.orEmpty().trim()
+        } else {
+            ""
+        }
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL.orEmpty().trim()
+        } else {
+            ""
+        }
+        val socName = if (socModel.isNotBlank()) {
+            "$socManufacturer $socModel".trim()
         } else {
             "${Build.HARDWARE} (${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"})"
         }
 
+        val nativeLibDir = activity.applicationInfo?.nativeLibraryDir.orEmpty()
         val hasVulkan = activity.packageManager.hasSystemFeature("android.hardware.vulkan.version")
-        val accelerator = if (hasVulkan) "vulkan" else "nnapi"
+        val hasHexagonRpc = probeHexagonRpcAvailable()
+        val hasHexagonSkels = probeBundledHexagonSkels(nativeLibDir)
+
+        val combinedSoc = "$socManufacturer $socModel ${Build.HARDWARE} ${Build.BOARD}".lowercase()
+        val isQualcomm = hasHexagonRpc ||
+            combinedSoc.contains("qualcomm") ||
+            combinedSoc.contains("qti") ||
+            combinedSoc.contains("qcom") ||
+            combinedSoc.contains("snapdragon") ||
+            Regex("""\bsm[678]\d{3}\b""").containsMatchIn(combinedSoc)
+        val isGoogleTensor = combinedSoc.contains("google") ||
+            combinedSoc.contains("tensor") ||
+            combinedSoc.contains("zuma") ||
+            combinedSoc.contains("gs101") ||
+            combinedSoc.contains("gs201")
+        val isMediaTek = combinedSoc.contains("mediatek") ||
+            combinedSoc.contains("dimensity") ||
+            Regex("""\bmt6[89]\d{2}\b""").containsMatchIn(combinedSoc)
+        val isExynos = combinedSoc.contains("exynos") ||
+            combinedSoc.contains("s5e")
+
+        val labelSuffix = socModel.ifBlank { Build.HARDWARE }
+        val (npuDetected, npuName) = when {
+            isQualcomm -> true to "Qualcomm Hexagon NPU ($labelSuffix)"
+            isGoogleTensor -> true to "Google Tensor TPU ($labelSuffix)"
+            isMediaTek -> true to "MediaTek APU ($labelSuffix)"
+            isExynos -> true to "Samsung Exynos NPU ($labelSuffix)"
+            else -> false to null
+        }
+
+        val accelerator = when {
+            hasHexagonRpc && hasHexagonSkels -> "hexagon_npu"
+            hasVulkan -> "vulkan"
+            else -> "cpu_fallback"
+        }
 
         val out = JSObject()
         out.put("totalRamMb", memInfo.totalMem / (1024L * 1024L))
@@ -153,9 +257,18 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
         out.put("freeDiskMb", freeMb)
         out.put("totalDiskMb", totalDiskMb)
         out.put("socName", socName)
+        if (socManufacturer.isNotBlank()) out.put("socManufacturer", socManufacturer)
+        if (socModel.isNotBlank()) out.put("socModel", socModel)
         out.put("accelerator", accelerator)
         out.put("osVersion", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         out.put("lowMemoryDevice", am.isLowRamDevice)
+        out.put("npuDetected", npuDetected)
+        if (npuName != null) out.put("npuName", npuName)
+        out.put("hasVulkan", hasVulkan)
+        out.put("hasHexagonRpc", hasHexagonRpc)
+        out.put("hasHexagonSkels", hasHexagonSkels)
+        out.put("hexagonAdspPathConfigured", adspLibraryPathConfigured)
+        if (nativeLibDir.isNotBlank()) out.put("nativeLibraryDir", nativeLibDir)
         invoke.resolve(out)
     }
 

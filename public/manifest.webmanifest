@@ -1,0 +1,34 @@
+{
+  "id": "/",
+  "name": "Forge & Fable",
+  "short_name": "Forge & Fable",
+  "description": "Dark-fantasy D&D 5e SRD tabletop RPG with BYOK AI Dungeon Master, 3D dice, and offline modular visuals.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0c0b0e",
+  "theme_color": "#0c0b0e",
+  "categories": ["games", "entertainment", "role-playing"],
+  "icons": [
+    {
+      "src": "/icons/icon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

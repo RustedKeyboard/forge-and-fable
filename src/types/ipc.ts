@@ -573,6 +573,51 @@ export type LlmProviderKind =
   | 'local_llama_cpp'
   | 'mobile_npu';
 
+export type LocalAcceleratorPreference = 'auto' | 'npu' | 'gpu' | 'cpu';
+
+export type RuntimeDeviceKind =
+  | 'npu'
+  | 'gpu'
+  | 'integrated_gpu'
+  | 'accelerator'
+  | 'cpu'
+  | 'unknown';
+
+export interface RuntimeBackendDevice {
+  index: number;
+  name: string;
+  description: string;
+  backend: string;
+  device_kind: RuntimeDeviceKind;
+  memory_total_mb: number;
+  memory_free_mb: number;
+}
+
+export interface ActiveLocalBackendStatus {
+  model_name: string;
+  device_index: number | null;
+  device_name: string;
+  backend: string;
+  device_kind: RuntimeDeviceKind;
+  offloaded_layers: number;
+  is_using_npu: boolean;
+  is_using_gpu: boolean;
+  fallback_reason: string | null;
+}
+
+export interface LocalRuntimeProbe {
+  local_llama_compiled: boolean;
+  compiled_backends: string[];
+  supports_gpu_offload: boolean;
+  npu_available: boolean;
+  gpu_available: boolean;
+  devices: RuntimeBackendDevice[];
+  recommended_device_name: string | null;
+  recommended_backend: string;
+  active_backend: ActiveLocalBackendStatus | null;
+  diagnostic_note: string;
+}
+
 export type ImageProviderKind =
   | 'disabled'
   | 'comfy_ui'
@@ -631,6 +676,8 @@ export interface AppSettings {
   graphics_modular: boolean;
   hot_window_turns: number;
   local_model_path: string | null;
+  local_accelerator: LocalAcceleratorPreference;
+  local_gpu_layers: number | null;
   image_art: ImageArtSettings;
   audio: AudioSettings;
   multiplayer: MultiplayerSettings;
@@ -1109,6 +1156,26 @@ export interface HardwareProfile {
   low_memory_device: boolean;
   detected_tier_id: string;
   ram_overridden: boolean;
+  npu_detected: boolean;
+  npu_vendor_or_name: string | null;
+  npu_runtime_ready: boolean;
+  has_hexagon_rpc: boolean;
+  has_hexagon_skels: boolean;
+  hexagon_adsp_path_configured: boolean;
+  active_inference_backend: string;
+  runtime_probe: LocalRuntimeProbe;
+}
+
+export interface LocalRuntimeDiagnostics {
+  configured_preference: LocalAcceleratorPreference;
+  configured_gpu_layers: number | null;
+  hardware: HardwareProfile;
+  is_npu_hardware_detected: boolean;
+  is_npu_runtime_ready: boolean;
+  is_using_npu: boolean;
+  is_using_gpu: boolean;
+  summary: string;
+  next_steps: string | null;
 }
 
 export interface RecommendedModelEntry {

@@ -15,7 +15,6 @@
         android:extractNativeLibs="true"
         android:theme="@style/Theme.forge_and_fable"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
-
         <!-- Required for Qualcomm Hexagon NPU (FastRPC / cDSP) -->
         <uses-native-library
             android:name="libcdsprpc.so"

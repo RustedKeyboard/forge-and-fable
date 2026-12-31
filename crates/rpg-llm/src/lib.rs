@@ -37,13 +37,17 @@ pub use turn::{
     TurnStatusSink, TurnStreamPhase,
 };
 pub use types::{
-    CancellationToken, ChatMessage, ChatRole, CodexUpdateKind, CodexUpdateProposal,
-    CompletionRequest, CompletionResponse, LlmToolCall, PendingRoll, PricingRates,
-    TurnStatePayload, UsageStats,
+    ActiveLocalBackendStatus, CancellationToken, ChatMessage, ChatRole, CodexUpdateKind,
+    CodexUpdateProposal, CompletionRequest, CompletionResponse, LlmToolCall,
+    LocalAcceleratorPreference, LocalRuntimeProbe, PendingRoll, PricingRates, RuntimeBackendDevice,
+    RuntimeDeviceKind, TurnStatePayload, UsageStats,
 };
 
 #[cfg(feature = "local-llama")]
-pub use providers::{clear_cached_local_model, LocalLlamaCpp, LocalLlamaCppConfig};
+pub use providers::{
+    clear_cached_local_model, last_active_local_backend, probe_local_llama_runtime, LocalLlamaCpp,
+    LocalLlamaCppConfig, DEFAULT_AUTO_OFFLOAD_LAYERS,
+};
 
 #[cfg(feature = "mobile-npu")]
 pub use providers::{MobileNpuBridge, MobileNpuConfig};

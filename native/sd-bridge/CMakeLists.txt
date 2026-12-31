@@ -50,6 +50,18 @@ target_include_directories(forge_sd PRIVATE
 
 target_link_libraries(forge_sd PRIVATE stable-diffusion)
 target_compile_definitions(forge_sd PRIVATE FORGE_SD_BUILD_DLL=1)
+if(GGML_HEXAGON)
+    target_compile_definitions(forge_sd PRIVATE GGML_USE_HEXAGON=1)
+endif()
+if(SD_VULKAN)
+    target_compile_definitions(forge_sd PRIVATE SD_USE_VULKAN=1)
+endif()
+if(SD_OPENCL)
+    target_compile_definitions(forge_sd PRIVATE SD_USE_OPENCL=1)
+endif()
+if(SD_METAL)
+    target_compile_definitions(forge_sd PRIVATE SD_USE_METAL=1)
+endif()
 
 if(ANDROID)
     # Keep only the 4 public C ABI symbols exported and strip internal ggml/SD symbols.

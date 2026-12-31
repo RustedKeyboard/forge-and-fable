@@ -29,9 +29,9 @@ use tauri::State;
 use crate::adjudicator::{adjudicate_and_commit_turn, AdjudicationSummary};
 use crate::error::AppError;
 use crate::hardware_profiler::{
-    build_hardware_recommendation_report, detect_hardware_profile, find_catalog_model,
-    inspect_model_install_status, load_mobile_model_catalog, HardwareRecommendationReport,
-    ModelInstallStatus,
+    build_hardware_recommendation_report, build_local_runtime_diagnostics, detect_hardware_profile,
+    find_catalog_model, inspect_model_install_status, load_mobile_model_catalog,
+    HardwareRecommendationReport, LocalRuntimeDiagnostics, ModelInstallStatus,
 };
 use crate::local_sd::{
     build_local_image_models_report, find_local_image_model, load_local_image_model_catalog,
@@ -462,12 +462,20 @@ pub fn perform_update_settings(
 ) -> Result<PublicSettingsView, AppError> {
     new_settings.validate()?;
     new_settings.save(&state.paths.settings_path)?;
-    {
+    let accel_changed = {
         let mut guard = state
             .settings
             .write()
             .map_err(|_| AppError::LockPoisoned("settings".into()))?;
+        let changed = guard.local_accelerator != new_settings.local_accelerator
+            || guard.local_gpu_layers != new_settings.local_gpu_layers
+            || guard.local_model_path != new_settings.local_model_path;
         *guard = new_settings;
+        changed
+    };
+    if accel_changed {
+        #[cfg(feature = "local-llama")]
+        rpg_llm::clear_cached_local_model();
     }
     build_public_settings(state)
 }
@@ -1670,6 +1678,19 @@ pub fn perform_get_hardware_profile_and_models(
     )
 }
 
+pub fn perform_get_local_runtime_diagnostics(
+    state: &AppState,
+) -> Result<LocalRuntimeDiagnostics, AppError> {
+    let settings = state.snapshot_settings()?;
+    let native_override = state.mobile_bridge.probe_native_hardware();
+    let hardware = detect_hardware_profile(&state.paths.models_dir, native_override, None);
+    Ok(build_local_runtime_diagnostics(
+        hardware,
+        settings.local_accelerator,
+        settings.local_gpu_layers,
+    ))
+}
+
 pub async fn perform_download_mobile_model(
     state: &AppState,
     model_id: &str,
@@ -1763,6 +1784,13 @@ pub fn get_hardware_profile_and_models(
     override_ram_gb: Option<u32>,
 ) -> Result<HardwareRecommendationReport, AppError> {
     perform_get_hardware_profile_and_models(&state, override_ram_gb)
+}
+
+#[tauri::command]
+pub fn get_local_runtime_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<LocalRuntimeDiagnostics, AppError> {
+    perform_get_local_runtime_diagnostics(&state)
 }
 
 #[tauri::command]

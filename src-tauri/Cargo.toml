@@ -16,6 +16,11 @@ path = "src/main.rs"
 [features]
 default = ["local-llama"]
 local-llama = ["rpg-llm/local-llama"]
+local-llama-vulkan = ["local-llama", "rpg-llm/local-llama-vulkan"]
+local-llama-opencl = ["local-llama", "rpg-llm/local-llama-opencl"]
+local-llama-metal = ["local-llama", "rpg-llm/local-llama-metal"]
+local-llama-cuda = ["local-llama", "rpg-llm/local-llama-cuda"]
+local-llama-dynamic-backends = ["local-llama", "rpg-llm/local-llama-dynamic-backends"]
 mobile-npu = ["rpg-llm/mobile-npu"]
 
 [build-dependencies]
