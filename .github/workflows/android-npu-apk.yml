@@ -74,7 +74,7 @@ jobs:
           cache: 'npm'
 
       - name: Setup JDK 21 (required by Gradle 9.9.2 / AGP 9.5.2)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -127,20 +127,30 @@ jobs:
             "platforms;android-36" \
             "build-tools;36.0.0"
 
-      - name: Extract Qualcomm Snapdragon Hexagon SDK & Android NDK r28b
+      - name: Extract Qualcomm Snapdragon Hexagon SDK & Android NDK
         run: |
           TOOLCHAIN_IMAGE="ghcr.io/snapdragon-toolchain/arm64-android:v0.7"
           docker pull --platform linux/amd64 "$TOOLCHAIN_IMAGE"
-          docker create --name snapdragon-tc "$TOOLCHAIN_IMAGE"
 
+          HEX_IN_CONTAINER=$(docker run --rm --entrypoint sh "$TOOLCHAIN_IMAGE" -c 'find /opt -maxdepth 4 -name hexagon_sdk.json 2>/dev/null | head -n 1 | sed "s|/hexagon_sdk.json||"')
+          NDK_IN_CONTAINER=$(docker run --rm --entrypoint sh "$TOOLCHAIN_IMAGE" -c 'find /opt -maxdepth 4 -name android.toolchain.cmake 2>/dev/null | head -n 1 | sed "s|/build/cmake/android.toolchain.cmake||"')
+          echo "Detected inside container: HEX_IN_CONTAINER=${HEX_IN_CONTAINER:-NONE}, NDK_IN_CONTAINER=${NDK_IN_CONTAINER:-NONE}"
+
+          if [ -z "$HEX_IN_CONTAINER" ] || [ -z "$NDK_IN_CONTAINER" ]; then
+            echo "ERROR: Failed to locate Hexagon SDK or Android NDK inside $TOOLCHAIN_IMAGE" >&2
+            docker run --rm --entrypoint sh "$TOOLCHAIN_IMAGE" -c 'ls -la /opt'
+            exit 1
+          fi
+
+          docker create --name snapdragon-tc "$TOOLCHAIN_IMAGE"
           sudo mkdir -p /opt/hexagon /opt/android-ndk
           sudo docker cp snapdragon-tc:/opt/hexagon/. /opt/hexagon/
-          sudo docker cp snapdragon-tc:/opt/android-ndk-r28b/. /opt/android-ndk/
+          sudo docker cp "snapdragon-tc:${NDK_IN_CONTAINER}/." /opt/android-ndk/
           docker rm snapdragon-tc
           docker rmi "$TOOLCHAIN_IMAGE"
           sudo chown -R "$(id -u):$(id -g)" /opt/hexagon /opt/android-ndk
 
-          HEX_ROOT=$(find /opt/hexagon -maxdepth 2 -name 'hexagon_sdk.json' -printf '%h\n' | head -n 1)
+          HEX_ROOT=$(find /opt/hexagon -maxdepth 3 -name 'hexagon_sdk.json' -printf '%h\n' | head -n 1)
           if [ -z "$HEX_ROOT" ]; then
             echo "ERROR: hexagon_sdk.json not found under /opt/hexagon" >&2
             ls -la /opt/hexagon
