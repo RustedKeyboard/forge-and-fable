@@ -1,6 +1,7 @@
 {
   "name": "forge-and-fable-ui",
   "private": true,
+  "license": "UNLICENSED",
   "version": "0.3.1",
   "type": "module",
   "scripts": {

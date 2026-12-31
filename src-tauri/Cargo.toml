@@ -2,7 +2,8 @@
 name = "forge-and-fable"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish = false
 description = "Forge & Fable — Cross-Platform BYOK + Local AI D&D 5e SRD RPG"
 
 [lib]

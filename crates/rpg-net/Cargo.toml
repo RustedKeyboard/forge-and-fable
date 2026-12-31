@@ -2,7 +2,8 @@
 name = "rpg-net"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish = false
 description = "Iroh-based P2P QUIC transport with self-hosted relay fallback, signaling, and wire protocol for Forge & Fable"
 
 [dependencies]
