@@ -208,10 +208,10 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> Result<String, LlmError
         tone_lines.push("Dynamic Tone Cue: Match the current scene mood and stakes.".to_string());
     }
     if input.graphics_modular {
-        tone_lines.push("Graphics Mode: Modular (set image_prompt to null).".to_string());
+        tone_lines.push("Graphics Mode: Modular (set image_prompt to null and omit <scene_prompt>).".to_string());
     } else {
         tone_lines.push(
-            "Graphics Mode: Hybrid AI Art (provide a concise image_prompt when scene changes)."
+            "Graphics Mode: Hybrid AI Art (when the location or atmosphere shifts, emit a compact <scene_prompt>wide-angle atmospheric environment description, no characters, painterly dark fantasy</scene_prompt> tag right before ---STATE_JSON---, or set image_prompt in JSON)."
                 .to_string(),
         );
     }
@@ -388,6 +388,46 @@ pub fn build_json_repair_messages(
          {broken_section}\n\n\
          Already-streamed narrative prose (derive scene, quick_actions, audio_cue, codex_updates, pending_roll, tool_calls from this):\n\
          {narrative}"
+    );
+
+    vec![ChatMessage::system(system), ChatMessage::user(user)]
+}
+
+/// Builds a lightweight prose-only rescue request when a small on-device model skipped
+/// PART 1 narration and jumped straight to `---STATE_JSON---`.
+pub fn build_narrative_rescue_messages(
+    input: &TurnPromptInput<'_>,
+    raw_state_json: Option<&str>,
+) -> Vec<ChatMessage> {
+    let persona = &input.campaign.persona;
+    let sanitized_input = sanitize_player_intent(input.player_input);
+    let active_party = select_party_view(input.campaign, input.active_character_id);
+    let hero_name = active_party
+        .first()
+        .map(|pc| pc.name.as_str())
+        .unwrap_or("the adventurer");
+    let recent_turns = format_recent_turns(input.memory);
+    let state_hint = raw_state_json
+        .map(|j| format!("\nScene/state hints: {j}"))
+        .unwrap_or_default();
+
+    let system = format!(
+        "You are {}, the Dungeon Master narrator for a D&D 5e tabletop RPG ({}).\n\
+         Write 2 to 4 vivid sentences of in-character story narration responding to the player's attempt.\n\
+         Output ONLY story prose. NEVER output JSON, code fences, `---STATE_JSON---`, tool calls, or `=== LAYER` headers.",
+        persona.name, persona.style_prompt
+    );
+
+    let user = format!(
+        "Active character: {hero_name}\n\
+         Current scene: {:?} ({:?}, {:?}, {:?})\n\
+         Recent turns:\n{recent_turns}{state_hint}\n\n\
+         Player attempt:\n{sanitized_input}\n\n\
+         Narrate what happens now in 2-4 sentences of pure story prose:",
+        input.campaign.current_scene.biome,
+        input.campaign.current_scene.time_of_day,
+        input.campaign.current_scene.lighting,
+        input.campaign.current_scene.mood,
     );
 
     vec![ChatMessage::system(system), ChatMessage::user(user)]

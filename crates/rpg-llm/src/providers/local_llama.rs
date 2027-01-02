@@ -520,6 +520,46 @@ pub fn clear_cached_local_model() {
     }
 }
 
+/// Returns `true` when a local GGUF model is currently resident in `MODEL_CACHE`.
+pub fn is_local_model_resident() -> bool {
+    model_cache()
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false)
+}
+
+/// Loads (or reuses) the configured local GGUF model onto the preferred accelerator (`HTP0` / GPU / CPU)
+/// so the compute arbiter can restore the Dungeon Master LLM asynchronously after art inference frees memory.
+pub fn preload_local_model(
+    config: &LocalLlamaCppConfig,
+    cancel: &CancellationToken,
+) -> Result<ActiveLocalBackendStatus, LlmError> {
+    config.validate()?;
+    if cancel.is_cancelled() {
+        return Err(LlmError::Cancelled {
+            partial_narrative: String::new(),
+            usage: UsageStats::default(),
+        });
+    }
+
+    let timeout_secs = config.timeout_secs.max(10);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let _serial = acquire_inference_lock_cancellable(cancel, deadline, timeout_secs)?;
+
+    if cancel.is_cancelled() {
+        return Err(LlmError::Cancelled {
+            partial_narrative: String::new(),
+            usage: UsageStats::default(),
+        });
+    }
+
+    let backend = global_backend()?;
+    let _model = load_or_get_cached_model(backend, config)?;
+    last_active_local_backend().ok_or_else(|| {
+        LlmError::ProviderUnavailable("local model loaded without active backend status".into())
+    })
+}
+
 fn load_or_get_cached_model(
     backend: &LlamaBackend,
     config: &LocalLlamaCppConfig,
@@ -1554,5 +1594,18 @@ mod tests {
         assert!(probe.local_llama_compiled);
         assert!(!probe.devices.is_empty());
         assert!(!probe.diagnostic_note.is_empty());
+    }
+
+    #[test]
+    fn residency_helper_and_precancelled_preload_behave_safely() {
+        clear_cached_local_model();
+        assert!(!is_local_model_resident());
+
+        let cfg = LocalLlamaCppConfig::new("nonexistent.gguf", "test-model");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = preload_local_model(&cfg, &cancel).expect_err("pre-cancelled preload must abort");
+        assert!(matches!(err, LlmError::Cancelled { .. }));
+        assert!(!is_local_model_resident());
     }
 }

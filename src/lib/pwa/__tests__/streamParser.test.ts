@@ -78,4 +78,25 @@ describe('DelimitedStreamParser', () => {
     const raw = '<|channel>thought internal plan <channel|>{"ok":true}';
     expect(stripThinkingBlocks(raw)).toBe('{"ok":true}');
   });
+
+  it('extracts and strips <scene_prompt> across 1-character chunks without leaking to prose', () => {
+    const input =
+      'Rain hammers the mossy ramparts.\n<scene_prompt>rain-lashed obsidian bridge over a glowing chasm, wide angle, no people</scene_prompt>\n---STATE_JSON---\n{"scene":{"biome":"ruins"},"quick_actions":["Cross"],"tool_calls":[],"codex_updates":[],"audio_cue":"none","image_prompt":null}';
+    const parser = new DelimitedStreamParser();
+    let streamed = '';
+    for (const ch of input) {
+      const delta = parser.pushChunk(ch);
+      if (delta) streamed += delta;
+    }
+    const fin = parser.finish();
+    streamed += fin.trailing_narrative;
+
+    expect(streamed).not.toContain('scene_prompt');
+    expect(streamed).not.toContain('obsidian bridge');
+    expect(fin.full_narrative).toBe('Rain hammers the mossy ramparts.');
+    expect(fin.extracted_scene_prompt).toBe(
+      'rain-lashed obsidian bridge over a glowing chasm, wide angle, no people',
+    );
+    expect(fin.raw_state_json).toContain('"biome":"ruins"');
+  });
 });

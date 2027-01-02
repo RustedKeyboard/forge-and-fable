@@ -370,7 +370,7 @@ export function CampaignWizard({
           : true;
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-4xl flex-col overflow-hidden p-4 md:p-6">
+    <div className="safe-bottom-lg md-safe-bottom-xl mx-auto flex h-full w-full max-w-4xl flex-col overflow-hidden p-4 md:p-6">
       {/* Header + Step Indicator */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div>

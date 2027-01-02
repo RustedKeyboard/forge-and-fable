@@ -1,6 +1,9 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
+  ArtBackendStatus,
+  ArtRequest,
+  ArtResult,
   CampaignRecord,
   CampaignSnapshotResponse,
   CampaignState,
@@ -72,6 +75,21 @@ import { isTauriRuntime } from './pwa/platform';
 import { webBackend } from './pwa/webBackend';
 
 export { isTauriRuntime } from './pwa/platform';
+
+/** Converts a local `$APPCACHE` / `$APPDATA` image file path into a safe WebView URL. */
+export function resolveArtFileUrl(filePath: string): string {
+  if (!filePath) return '';
+  if (
+    filePath.startsWith('data:') ||
+    filePath.startsWith('http://') ||
+    filePath.startsWith('https://') ||
+    filePath.startsWith('asset://') ||
+    filePath.startsWith('blob:')
+  ) {
+    return filePath;
+  }
+  return isTauriRuntime() ? convertFileSrc(filePath) : filePath;
+}
 
 // ============================================================================
 // Public Typed API Surface (1:1 with src-tauri/src/commands.rs)
@@ -397,6 +415,31 @@ export const api = {
   async activateLocalImageModel(modelId: string): Promise<PublicSettingsView> {
     if (isTauriRuntime()) return invoke<PublicSettingsView>('activate_local_image_model', { modelId });
     return webBackend.activateLocalImageModel(modelId);
+  },
+
+  async probeArtBackends(): Promise<ArtBackendStatus> {
+    if (isTauriRuntime()) return invoke<ArtBackendStatus>('probe_art_backends');
+    return webBackend.probeArtBackends();
+  },
+
+  async generateArt(req: ArtRequest): Promise<ArtResult> {
+    if (isTauriRuntime()) return invoke<ArtResult>('generate_art', { req });
+    return webBackend.generateArt(req);
+  },
+
+  async cancelArtJob(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke<void>('cancel_art_job');
+      return;
+    }
+    return webBackend.cancelArtJob();
+  },
+
+  async persistNpcPortrait(sourcePath: string, npcId: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('persist_npc_portrait', { sourcePath, npcId });
+    }
+    return webBackend.persistNpcPortrait(sourcePath, npcId);
   },
 
   async subscribeMultiplayerEvents(

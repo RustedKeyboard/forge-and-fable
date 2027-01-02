@@ -34,8 +34,8 @@ use crate::hardware_profiler::{
     HardwareRecommendationReport, LocalRuntimeDiagnostics, ModelInstallStatus,
 };
 use crate::local_sd::{
-    build_local_image_models_report, find_local_image_model, load_local_image_model_catalog,
-    LocalImageModelKind, LocalImageModelsReport,
+    build_local_image_models_report, find_local_image_model, inspect_image_model_install_status,
+    load_local_image_model_catalog, LocalImageModelKind, LocalImageModelsReport,
 };
 use crate::model_downloader::{
     delete_model_files, download_model_resumable, DownloadOptions, DownloadedModelInfo,
@@ -579,6 +579,13 @@ pub fn perform_load_campaign(
     })
 }
 
+fn is_local_llm_provider(kind: LlmProviderKind) -> bool {
+    matches!(
+        kind,
+        LlmProviderKind::LocalLlamaCpp | LlmProviderKind::MobileNpu
+    )
+}
+
 pub async fn run_turn_with_provider(
     state: &AppState,
     provider: &dyn LlmProvider,
@@ -594,6 +601,20 @@ pub async fn run_turn_with_provider(
     }
 
     let settings = state.snapshot_settings()?;
+    // Preempt any in-flight SceneBackdrop immediately when the player submits an action.
+    state.compute_arbiter.cancel_art_job(&state.mobile_bridge);
+    let _arbiter_guard = if is_local_llm_provider(settings.provider_kind)
+        || provider.provider_id() == "local_llama_cpp"
+    {
+        Some(
+            state
+                .compute_arbiter
+                .acquire_for_llm_turn(&state.mobile_bridge)
+                .await,
+        )
+    } else {
+        None
+    };
     let (cancel_token, _guard) = state.acquire_stream(&req.campaign_id)?;
 
     // Gather immutable snapshot from SQLite before awaiting network I/O (never hold DB mutex across .await).
@@ -1051,6 +1072,20 @@ pub async fn run_chronicle_with_provider(
     req: GenerateChronicleIpcRequest,
     emit: Arc<dyn Fn(ChronicleStreamEvent) + Send + Sync>,
 ) -> Result<GeneratedChronicleResult, AppError> {
+    let settings = state.snapshot_settings()?;
+    state.compute_arbiter.cancel_art_job(&state.mobile_bridge);
+    let _arbiter_guard = if is_local_llm_provider(settings.provider_kind)
+        || provider.provider_id() == "local_llama_cpp"
+    {
+        Some(
+            state
+                .compute_arbiter
+                .acquire_for_llm_turn(&state.mobile_bridge)
+                .await,
+        )
+    } else {
+        None
+    };
     let stream_key = format!("chronicle:{}", req.campaign_id);
     let (cancel_token, _guard) = state.acquire_stream(&stream_key)?;
 
@@ -1251,6 +1286,17 @@ pub async fn suggest_character_flavor_cmd(
     request: CharacterFlavorRequest,
 ) -> Result<CharacterFlavorResult, AppError> {
     let settings = state.snapshot_settings()?;
+    state.compute_arbiter.cancel_art_job(&state.mobile_bridge);
+    let _arbiter_guard = if is_local_llm_provider(settings.provider_kind) {
+        Some(
+            state
+                .compute_arbiter
+                .acquire_for_llm_turn(&state.mobile_bridge)
+                .await,
+        )
+    } else {
+        None
+    };
     let provider_opt = settings.build_provider(state.secrets.as_ref()).ok();
     let (cancel_token, _guard) = state.acquire_stream("character_flavor")?;
     let res = suggest_character_flavor(
@@ -1526,6 +1572,17 @@ pub async fn generate_custom_entity(
     request: GenerateEntityIpcRequest,
 ) -> Result<GeneratedEntityResult, AppError> {
     let settings = state.snapshot_settings()?;
+    state.compute_arbiter.cancel_art_job(&state.mobile_bridge);
+    let _arbiter_guard = if is_local_llm_provider(settings.provider_kind) {
+        Some(
+            state
+                .compute_arbiter
+                .acquire_for_llm_turn(&state.mobile_bridge)
+                .await,
+        )
+    } else {
+        None
+    };
     let provider = settings.build_provider(state.secrets.as_ref())?;
     let (cancel_token, _guard) = state.acquire_stream("entity_generator")?;
 
@@ -1865,18 +1922,150 @@ pub async fn perform_download_local_image_model(
 
     let stream_key = format!("download_img:{}", spec.id);
     let (cancel_token, _guard) = state.acquire_stream(&stream_key)?;
-    let dl_spec = spec.to_mobile_download_spec();
 
-    download_model_resumable(
-        &dl_spec,
-        &state.paths.models_dir,
-        hardware.free_disk_mb,
-        &state.mobile_bridge,
-        cancel_token,
-        options,
-        emit,
-    )
-    .await
+    if spec.pack_files.is_empty() {
+        let dl_spec = spec.to_mobile_download_spec();
+        return download_model_resumable(
+            &dl_spec,
+            &state.paths.models_dir,
+            hardware.free_disk_mb,
+            &state.mobile_bridge,
+            cancel_token,
+            options,
+            emit,
+        )
+        .await;
+    }
+
+    // Multi-file QNN pack download: fetch each file sequentially into `<models_dir>/qnn/<pack_id>/`
+    // using the exact same resumable HTTP Range + SHA-256 pipeline, then write `manifest.json`.
+    let pack_dir = spec.resolve_pack_dir(&state.paths.models_dir);
+    std::fs::create_dir_all(&pack_dir)?;
+
+    if !options.skip_disk_space_check && hardware.free_disk_mb < spec.min_free_disk_mb {
+        let err = AppError::InsufficientStorage(format!(
+            "model pack '{}' requires at least {} MB free disk space (only {} MB available)",
+            spec.name, spec.min_free_disk_mb, hardware.free_disk_mb
+        ));
+        emit(ModelDownloadEvent::Error {
+            model_id: spec.id.clone(),
+            code: err.code().to_string(),
+            message: err.to_string(),
+        });
+        return Err(err);
+    }
+
+    let total_files = spec.pack_files.len().max(1);
+    let mut total_bytes: u64 = 0;
+    let mut all_verified = true;
+    let mut file_names = Vec::with_capacity(total_files);
+
+    for (idx, pf) in spec.pack_files.iter().enumerate() {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let child_spec = spec.file_download_spec(pf, idx);
+        let parent_id = spec.id.clone();
+        let emit_outer = Arc::clone(&emit);
+        let child_emit: Arc<dyn Fn(ModelDownloadEvent) + Send + Sync> = Arc::new(move |ev| {
+            let mapped = match ev {
+                ModelDownloadEvent::Started {
+                    filename,
+                    resumed_from_bytes,
+                    total_bytes,
+                    expected_sha256,
+                    ..
+                } => ModelDownloadEvent::Started {
+                    model_id: parent_id.clone(),
+                    filename,
+                    resumed_from_bytes,
+                    total_bytes,
+                    expected_sha256,
+                },
+                ModelDownloadEvent::Progress {
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_bytes_per_sec,
+                    fraction,
+                    ..
+                } => {
+                    let combined_frac = fraction
+                        .map(|f| ((idx as f64) + f.clamp(0.0, 1.0)) / (total_files as f64));
+                    ModelDownloadEvent::Progress {
+                        model_id: parent_id.clone(),
+                        downloaded_bytes,
+                        total_bytes,
+                        speed_bytes_per_sec,
+                        fraction: combined_frac,
+                    }
+                }
+                ModelDownloadEvent::Verifying { .. } => ModelDownloadEvent::Verifying {
+                    model_id: parent_id.clone(),
+                },
+                ModelDownloadEvent::Paused {
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } => ModelDownloadEvent::Paused {
+                    model_id: parent_id.clone(),
+                    downloaded_bytes,
+                    total_bytes,
+                },
+                ModelDownloadEvent::Error { code, message, .. } => ModelDownloadEvent::Error {
+                    model_id: parent_id.clone(),
+                    code,
+                    message,
+                },
+                // Suppress intermediate per-file Completed events until the full pack manifest is written.
+                ModelDownloadEvent::Completed(_) => return,
+            };
+            emit_outer(mapped);
+        });
+
+        let mut child_opts = options.clone();
+        child_opts.skip_disk_space_check = true;
+        let info = download_model_resumable(
+            &child_spec,
+            &pack_dir,
+            hardware.free_disk_mb,
+            &state.mobile_bridge,
+            cancel_token.clone(),
+            child_opts,
+            child_emit,
+        )
+        .await?;
+        total_bytes = total_bytes.saturating_add(info.file_size_bytes);
+        all_verified &= info.verified;
+        file_names.push(pf.filename.clone());
+    }
+
+    let manifest = serde_json::json!({
+        "id": spec.id,
+        "name": spec.name,
+        "format": spec.format,
+        "runtime": spec.runtime,
+        "quantization": spec.quantization,
+        "recommended_width": spec.recommended_width,
+        "recommended_height": spec.recommended_height,
+        "recommended_steps": spec.recommended_steps,
+        "recommended_cfg_scale": spec.recommended_cfg_scale,
+        "recommended_sampler": spec.recommended_sampler,
+        "files": file_names,
+    });
+    let manifest_path = pack_dir.join("manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    let info = DownloadedModelInfo {
+        model_id: spec.id.clone(),
+        filename: "manifest.json".to_string(),
+        file_path: pack_dir.to_string_lossy().to_string(),
+        file_size_bytes: total_bytes,
+        sha256: String::new(),
+        verified: all_verified,
+        resumed_from_bytes: 0,
+    };
+    emit(ModelDownloadEvent::Completed(info.clone()));
+    Ok(info)
 }
 
 pub fn perform_cancel_local_image_model_download(
@@ -1896,9 +2085,20 @@ pub fn perform_delete_local_image_model(
         .ok_or_else(|| AppError::ModelNotFound(model_id.to_string()))?;
 
     let _ = perform_cancel_local_image_model_download(state, &spec.id);
-    let removed = delete_model_files(&state.paths.models_dir, &spec.filename)?;
+    let (removed, deleted_path) = if spec.pack_files.is_empty() {
+        let ok = delete_model_files(&state.paths.models_dir, &spec.filename)?;
+        (ok, state.paths.models_dir.join(&spec.filename))
+    } else {
+        let pack_dir = spec.resolve_pack_dir(&state.paths.models_dir);
+        let ok = if pack_dir.exists() {
+            std::fs::remove_dir_all(&pack_dir)?;
+            true
+        } else {
+            false
+        };
+        (ok, pack_dir)
+    };
 
-    let deleted_path = state.paths.models_dir.join(&spec.filename);
     let mut settings = state.snapshot_settings()?;
     let mut changed = false;
     if settings
@@ -1934,8 +2134,7 @@ pub fn perform_activate_local_image_model(
     let spec = find_local_image_model(&catalog, model_id)
         .ok_or_else(|| AppError::ModelNotFound(model_id.to_string()))?;
 
-    let dl_spec = spec.to_mobile_download_spec();
-    let status = inspect_model_install_status(&state.paths.models_dir, &dl_spec);
+    let status = inspect_image_model_install_status(&state.paths.models_dir, &spec);
     let ModelInstallStatus::Installed { file_path, .. } = status else {
         return Err(AppError::Config(format!(
             "Local image model '{}' is not downloaded yet. Complete the download before activating it.",
@@ -1976,6 +2175,23 @@ pub fn perform_activate_local_image_model(
         }
         LocalImageModelKind::Taesd => {
             settings.image_art.local_taesd_path = Some(file_path);
+        }
+        LocalImageModelKind::BgRemover => {
+            // `ormbg.tflite` is resolved automatically by BgRemover from `<models_dir>/ormbg.tflite`.
+            settings.image_art.enabled = true;
+            if settings.image_art.provider_kind == ImageProviderKind::Disabled {
+                settings.image_art.provider_kind = ImageProviderKind::LocalOnDevice;
+            }
+        }
+        LocalImageModelKind::QnnPack => {
+            settings.image_art.enabled = true;
+            settings.image_art.provider_kind = ImageProviderKind::LocalOnDevice;
+            settings.image_art.local_model_path = Some(file_path);
+            settings.image_art.model = spec.id;
+            settings.image_art.width = spec.recommended_width;
+            settings.image_art.height = spec.recommended_height;
+            settings.image_art.steps = spec.recommended_steps;
+            settings.image_art.cfg_scale = spec.recommended_cfg_scale;
         }
     }
     perform_update_settings(state, settings)

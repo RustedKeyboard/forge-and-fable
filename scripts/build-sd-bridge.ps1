@@ -36,13 +36,21 @@ $NinjaExe = Find-Tool "ninja" @(
     "$env:APPDATA\Python\Python312\Scripts\ninja.exe"
 )
 
+$SdCppCommit = "400a53052b71177602590abfb33f8a39829d7d0a"
+
 if (-not (Test-Path (Join-Path $UpstreamDir "CMakeLists.txt"))) {
-    Write-Host "Cloning stable-diffusion.cpp + ggml submodule..." -ForegroundColor Cyan
-    New-Item -ItemType Directory -Force -Path (Split-Path $UpstreamDir -Parent) | Out-Null
-    git clone --depth 1 https://github.com/leejet/stable-diffusion.cpp.git $UpstreamDir
+    Write-Host "Fetching pinned stable-diffusion.cpp ($SdCppCommit) + ggml submodule..." -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path $UpstreamDir | Out-Null
     Push-Location $UpstreamDir
     try {
+        git init
+        git remote add origin https://github.com/leejet/stable-diffusion.cpp.git
+        git fetch --depth 1 origin $SdCppCommit
+        if ($LASTEXITCODE -ne 0) { throw "git fetch failed for stable-diffusion.cpp ($SdCppCommit)" }
+        git checkout FETCH_HEAD
+        if ($LASTEXITCODE -ne 0) { throw "git checkout failed for stable-diffusion.cpp ($SdCppCommit)" }
         git submodule update --init --depth 1 ggml
+        if ($LASTEXITCODE -ne 0) { throw "git submodule init failed for ggml" }
     } finally {
         Pop-Location
     }

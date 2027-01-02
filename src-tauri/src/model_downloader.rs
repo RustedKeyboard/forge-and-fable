@@ -307,10 +307,18 @@ pub async fn download_model_resumable(
         return Err(err);
     }
 
-    let client = Client::builder()
+    let mut client_builder = Client::builder()
         .connect_timeout(Duration::from_secs(options.connect_timeout_secs))
-        .user_agent("ForgeAndFable/0.1 (Tauri v2 Resumable Model Downloader)")
-        .build()?;
+        .user_agent("ForgeAndFable/0.1 (Tauri v2 Resumable Model Downloader)");
+    let is_loopback = |u: &str| {
+        u.starts_with("http://127.0.0.1")
+            || u.starts_with("http://localhost")
+            || u.starts_with("http://[::1]")
+    };
+    if is_loopback(&download_url) || is_loopback(&options.hf_api_base_url) {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder.build()?;
 
     let mut expected_sha256 =
         resolve_expected_sha256(&client, spec, Some(&meta), &options.hf_api_base_url).await;

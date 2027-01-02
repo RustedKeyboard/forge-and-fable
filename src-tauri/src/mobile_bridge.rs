@@ -46,6 +46,59 @@ pub struct MobileDownloadGuardState {
     pub total_bytes: Option<u64>,
 }
 
+/// Snapshot of on-device QNN HTP & LiteRT background-removal readiness from native Kotlin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NativeArtProbeSnapshot {
+    pub qnn_htp_ready: bool,
+    pub detected_soc: Option<String>,
+    pub installed_qnn_packs: Vec<String>,
+    pub bg_remover_ready: bool,
+    pub bg_remover_path: Option<String>,
+    pub available_ram_mb: Option<u64>,
+    pub notes: Option<String>,
+}
+
+/// Request payload dispatched to `ForgeFableMobilePlugin.runQnnArt`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQnnArtPayload {
+    pub kind: String,
+    pub pack_dir: String,
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub seed: i64,
+    pub output_path: String,
+    pub output_format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQnnArtOutput {
+    pub file_path: String,
+    pub backend_label: Option<String>,
+}
+
+/// Request payload dispatched to `ForgeFableMobilePlugin.removeBackground`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeBgRemovePayload {
+    pub input_path: String,
+    pub output_path: String,
+    pub model_path: Option<String>,
+    pub release_after: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeBgRemoveOutput {
+    pub file_path: String,
+    pub cutout_applied: bool,
+}
+
 /// Platform-agnostic bridge to native Android (Kotlin) / iOS (Swift) plugin capabilities.
 ///
 /// Desktop builds use `DesktopNoopMobileBridge`, while Android/iOS builds wire
@@ -71,6 +124,35 @@ pub trait MobilePlatformBridge: Send + Sync {
     /// LAN mDNS (`_forgefable._udp.local.`) multicast packets while hosting or scanning.
     /// No-op on Desktop and iOS (iOS uses `NSLocalNetworkUsageDescription` + `NSBonjourServices`).
     fn set_multicast_lock(&self, _enabled: bool) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn probe_native_art(
+        &self,
+        _models_dir: &str,
+    ) -> Result<Option<NativeArtProbeSnapshot>, AppError> {
+        Ok(None)
+    }
+
+    fn run_qnn_art(
+        &self,
+        _payload: &NativeQnnArtPayload,
+    ) -> Result<NativeQnnArtOutput, AppError> {
+        Err(AppError::MobileBridge(
+            "QNN HTP art runtime is only available on flagship Snapdragon Android devices".into(),
+        ))
+    }
+
+    fn remove_background(
+        &self,
+        _payload: &NativeBgRemovePayload,
+    ) -> Result<NativeBgRemoveOutput, AppError> {
+        Err(AppError::MobileBridge(
+            "LiteRT background removal is only available on Android devices".into(),
+        ))
+    }
+
+    fn cancel_native_art(&self) -> Result<(), AppError> {
         Ok(())
     }
 }
@@ -222,6 +304,32 @@ impl MobileBridgeHandle {
             let _ = bridge.set_multicast_lock(enabled);
         }
     }
+
+    pub fn probe_native_art(&self, models_dir: &str) -> Option<NativeArtProbeSnapshot> {
+        self.current_bridge()
+            .ok()
+            .and_then(|b| b.probe_native_art(models_dir).ok().flatten())
+    }
+
+    pub fn run_qnn_art(
+        &self,
+        payload: &NativeQnnArtPayload,
+    ) -> Result<NativeQnnArtOutput, AppError> {
+        self.current_bridge()?.run_qnn_art(payload)
+    }
+
+    pub fn remove_background(
+        &self,
+        payload: &NativeBgRemovePayload,
+    ) -> Result<NativeBgRemoveOutput, AppError> {
+        self.current_bridge()?.remove_background(payload)
+    }
+
+    pub fn cancel_native_art(&self) {
+        if let Ok(bridge) = self.current_bridge() {
+            let _ = bridge.cancel_native_art();
+        }
+    }
 }
 
 #[cfg(mobile)]
@@ -342,6 +450,45 @@ mod native_impl {
                 )
                 .map(|_| ())
                 .map_err(|e| AppError::MobileBridge(format!("native setMulticastLock failed: {e}")))
+        }
+
+        fn probe_native_art(
+            &self,
+            models_dir: &str,
+        ) -> Result<Option<NativeArtProbeSnapshot>, AppError> {
+            let snap: NativeArtProbeSnapshot = self
+                .handle
+                .run_mobile_plugin(
+                    "probeNativeArt",
+                    serde_json::json!({ "modelsDir": models_dir }),
+                )
+                .map_err(|e| AppError::MobileBridge(format!("native probeNativeArt failed: {e}")))?;
+            Ok(Some(snap))
+        }
+
+        fn run_qnn_art(
+            &self,
+            payload: &NativeQnnArtPayload,
+        ) -> Result<NativeQnnArtOutput, AppError> {
+            self.handle
+                .run_mobile_plugin("runQnnArt", payload)
+                .map_err(|e| AppError::MobileBridge(format!("native runQnnArt failed: {e}")))
+        }
+
+        fn remove_background(
+            &self,
+            payload: &NativeBgRemovePayload,
+        ) -> Result<NativeBgRemoveOutput, AppError> {
+            self.handle
+                .run_mobile_plugin("removeBackground", payload)
+                .map_err(|e| AppError::MobileBridge(format!("native removeBackground failed: {e}")))
+        }
+
+        fn cancel_native_art(&self) -> Result<(), AppError> {
+            self.handle
+                .run_mobile_plugin::<serde_json::Value>("cancelNativeArt", serde_json::json!({}))
+                .map(|_| ())
+                .map_err(|e| AppError::MobileBridge(format!("native cancelNativeArt failed: {e}")))
         }
     }
 }

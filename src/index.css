@@ -176,18 +176,84 @@
   }
 }
 
-/* Mobile Safe-Area & Touch Ergonomics (Milestone 5) */
+/* Mobile Safe-Area & Touch Ergonomics (Milestone 5 + Android Edge-to-Edge Cutouts) */
+:root {
+  --ff-safe-top: max(env(safe-area-inset-top, 0px), var(--android-safe-top, 0px));
+  --ff-safe-right: max(env(safe-area-inset-right, 0px), var(--android-safe-right, 0px));
+  --ff-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--android-safe-bottom, 0px));
+  --ff-safe-left: max(env(safe-area-inset-left, 0px), var(--android-safe-left, 0px));
+}
+
 .safe-top {
-  padding-top: max(0.5rem, env(safe-area-inset-top));
+  padding-top: calc(var(--ff-safe-top) + 0.5rem);
+}
+
+.safe-top-lg {
+  padding-top: calc(var(--ff-safe-top) + 0.75rem);
 }
 
 .safe-bottom {
-  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  padding-bottom: calc(var(--ff-safe-bottom) + 0.5rem);
+}
+
+.safe-bottom-lg {
+  padding-bottom: calc(var(--ff-safe-bottom) + 1rem);
 }
 
 .safe-x {
-  padding-left: max(0.75rem, env(safe-area-inset-left));
-  padding-right: max(0.75rem, env(safe-area-inset-right));
+  padding-left: calc(var(--ff-safe-left) + 0.75rem);
+  padding-right: calc(var(--ff-safe-right) + 0.75rem);
+}
+
+.safe-x-inset {
+  padding-left: var(--ff-safe-left);
+  padding-right: var(--ff-safe-right);
+}
+
+.safe-right {
+  padding-right: calc(var(--ff-safe-right) + 0.875rem);
+}
+
+.safe-modal-overlay {
+  padding-top: calc(var(--ff-safe-top) + 1rem);
+  padding-right: calc(var(--ff-safe-right) + 1rem);
+  padding-bottom: calc(var(--ff-safe-bottom) + 1rem);
+  padding-left: calc(var(--ff-safe-left) + 1rem);
+}
+
+@media (min-width: 640px) {
+  .sm-safe-bottom {
+    padding-bottom: calc(var(--ff-safe-bottom) + 0.75rem);
+  }
+
+  .sm-safe-modal-overlay {
+    padding-top: calc(var(--ff-safe-top) + 1rem);
+    padding-right: calc(var(--ff-safe-right) + 1rem);
+    padding-bottom: calc(var(--ff-safe-bottom) + 1rem);
+    padding-left: calc(var(--ff-safe-left) + 1rem);
+  }
+
+  .sm-modal-header-pad {
+    padding-top: 0.875rem;
+    padding-bottom: 0.875rem;
+    padding-left: 1.25rem;
+    padding-right: 1.25rem;
+  }
+
+  .sm-modal-tabs-pad {
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+
+  .sm-modal-body-pad {
+    padding: 1.25rem;
+  }
+}
+
+@media (min-width: 768px) {
+  .md-safe-bottom-xl {
+    padding-bottom: calc(var(--ff-safe-bottom) + 1.5rem);
+  }
 }
 
 .touch-target {

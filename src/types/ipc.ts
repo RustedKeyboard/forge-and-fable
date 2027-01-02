@@ -1250,10 +1250,16 @@ export type ModelDownloadEvent =
   | { event: 'error'; data: { model_id: string; code: string; message: string } };
 
 // ============================================================================
-// On-Device Stable Diffusion (`stable-diffusion.cpp`) Model Management
+// On-Device Stable Diffusion (`stable-diffusion.cpp`) & QNN Art Management
 // ============================================================================
 
-export type LocalImageModelKind = 'checkpoint' | 'taesd';
+export type LocalImageModelKind = 'checkpoint' | 'taesd' | 'bg_remover' | 'qnn_pack';
+
+export interface PackFileSpec {
+  filename: string;
+  download_url: string;
+  sha256?: string | null;
+}
 
 export interface LocalImageModelSpec {
   id: string;
@@ -1277,6 +1283,41 @@ export interface LocalImageModelSpec {
   sha256: string | null;
   verify_from_hf_api: boolean;
   strengths: string;
+  target_subdir?: string | null;
+  pack_files?: PackFileSpec[];
+}
+
+export type ArtBackend = 'qnn_htp' | 'sd_cpp_fallback';
+export type ArtJobKind = 'scene_backdrop' | 'npc_portrait';
+
+export interface ArtRequest {
+  kind: ArtJobKind;
+  prompt: string;
+  negative_prompt: string;
+  width: number;
+  height: number;
+  steps: number;
+  seed?: number | null;
+  remove_background: boolean;
+}
+
+export interface ArtResult {
+  file_path: string;
+  backend_used: ArtBackend;
+  duration_ms: number;
+  cutout_applied: boolean;
+}
+
+export interface ArtBackendStatus {
+  qnn_htp_ready: boolean;
+  detected_soc: string;
+  is_flagship_soc: boolean;
+  installed_qnn_packs: string[];
+  sd_cpp_ready: boolean;
+  bg_remover_ready: boolean;
+  active_backend: ArtBackend | null;
+  auto_scene_allowed: boolean;
+  notes: string | null;
 }
 
 export interface LocalSdRuntimeStatus {

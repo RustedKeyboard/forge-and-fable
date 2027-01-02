@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CloudRain,
   Database,
@@ -27,6 +27,7 @@ interface SceneBackdropProps {
   className?: string;
   aiArtEnabled?: boolean;
   aiArt?: SceneArtResponse | null;
+  onDeviceArtUrl?: string | null;
   aiArtLoading?: boolean;
   aiArtError?: string | null;
   onGenerateAiArt?: (forceRegenerate?: boolean) => void;
@@ -136,6 +137,7 @@ export function SceneBackdrop({
   className = '',
   aiArtEnabled = false,
   aiArt = null,
+  onDeviceArtUrl = null,
   aiArtLoading = false,
   aiArtError = null,
   onGenerateAiArt,
@@ -145,9 +147,32 @@ export function SceneBackdrop({
   const [collapsed, setCollapsed] = useState(false);
   const [preferAiLayer, setPreferAiLayer] = useState(true);
 
+  const activeArtSrc = onDeviceArtUrl ?? aiArt?.data_url ?? null;
+  const [displayedSrc, setDisplayedSrc] = useState<string | null>(activeArtSrc);
+  const [incomingSrc, setIncomingSrc] = useState<string | null>(null);
+  const [incomingReady, setIncomingReady] = useState(false);
+
+  useEffect(() => {
+    if (!activeArtSrc) {
+      setDisplayedSrc(null);
+      setIncomingSrc(null);
+      setIncomingReady(false);
+      return;
+    }
+    if (activeArtSrc === displayedSrc) return;
+    if (!displayedSrc) {
+      setDisplayedSrc(activeArtSrc);
+      setIncomingSrc(null);
+      setIncomingReady(false);
+      return;
+    }
+    setIncomingSrc(activeArtSrc);
+    setIncomingReady(false);
+  }, [activeArtSrc, displayedSrc]);
+
   const lightingSpec = LIGHTING_OVERLAY[scene.lighting] ?? LIGHTING_OVERLAY.daylight;
   const moodSpec = MOOD_GRADING[scene.mood] ?? MOOD_GRADING.calm;
-  const showAiImage = Boolean(aiArt && preferAiLayer);
+  const showAiImage = Boolean(activeArtSrc && preferAiLayer);
   const showFullVisuals = graphicsModular || showAiImage || aiArtEnabled;
 
   // Compact strip fallback when modular visuals & AI art are both disabled or collapsed
@@ -221,14 +246,36 @@ export function SceneBackdrop({
         />
       </div>
 
-      {/* LAYER 1B (Optional Hybrid AI Art): Smooth crossfade over modular plate when cached/ready */}
-      {showAiImage && aiArt && (
-        <img
-          src={aiArt.data_url}
-          alt={`AI Scene Illustration: ${formatSnakeLabel(scene.biome)}`}
-          className="absolute inset-0 h-full w-full object-cover transition-opacity duration-700"
-          style={{ filter: moodSpec.filter }}
-        />
+      {/* LAYER 1B (Optional Hybrid / On-Device QNN AI Art): Dual-buffer cross-fade over modular plate */}
+      {showAiImage && (
+        <>
+          {displayedSrc && (
+            <img
+              src={displayedSrc}
+              alt={`AI Scene Illustration: ${formatSnakeLabel(scene.biome)}`}
+              className="absolute inset-0 h-full w-full object-cover transition-opacity duration-700"
+              style={{ filter: moodSpec.filter }}
+            />
+          )}
+          {incomingSrc && (
+            <img
+              src={incomingSrc}
+              alt={`AI Scene Illustration: ${formatSnakeLabel(scene.biome)}`}
+              onLoad={() => {
+                setIncomingReady(true);
+                window.setTimeout(() => {
+                  setDisplayedSrc(incomingSrc);
+                  setIncomingSrc(null);
+                  setIncomingReady(false);
+                }, 720);
+              }}
+              className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-700 ${
+                incomingReady ? 'opacity-100' : 'opacity-0'
+              }`}
+              style={{ filter: moodSpec.filter }}
+            />
+          )}
+        </>
       )}
 
       {/* LAYER 2A: CSS Lighting Shader Overlay */}
@@ -281,7 +328,7 @@ export function SceneBackdrop({
 
             {!previewMode && aiArtEnabled && onGenerateAiArt && (
               <div className="flex items-center gap-1">
-                {aiArt && (
+                {(aiArt || onDeviceArtUrl) && (
                   <button
                     type="button"
                     onClick={() => setPreferAiLayer((v) => !v)}
@@ -374,7 +421,13 @@ export function SceneBackdrop({
             >
               Mood: {formatSnakeLabel(scene.mood)}
             </span>
-            {showAiImage && aiArt && (
+            {showAiImage && onDeviceArtUrl && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-obsidian-950/70 px-2 py-0.5 text-emerald-200 backdrop-blur-md">
+                <Sparkles className="h-2.5 w-2.5" />
+                QNN HTP NPU
+              </span>
+            )}
+            {showAiImage && !onDeviceArtUrl && aiArt && (
               <span
                 title={`Prompt hash: ${aiArt.prompt_hash.slice(0, 12)}`}
                 className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-obsidian-950/70 px-2 py-0.5 text-emerald-200 backdrop-blur-md"

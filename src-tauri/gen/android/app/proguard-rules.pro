@@ -3,6 +3,15 @@
 -keep class com.forgeandfable.app.SetSecretArgs { *; }
 -keep class com.forgeandfable.app.KeyArgs { *; }
 -keep class com.forgeandfable.app.DownloadGuardArgs { *; }
+-keep class com.forgeandfable.app.MulticastLockArgs { *; }
+-keep class com.forgeandfable.app.ProbeNativeArtArgs { *; }
+-keep class com.forgeandfable.app.RunQnnArtArgs { *; }
+-keep class com.forgeandfable.app.RemoveBgArgs { *; }
+-keep class com.forgeandfable.app.art.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }
+-keep class com.qualcomm.qti.** { *; }
+-keep class org.tensorflow.lite.** { *; }
+-dontwarn org.tensorflow.lite.Delegate
 -keepattributes *Annotation*
 # You can control the set of applied configuration files using the
 # proguardFiles setting in build.gradle.

@@ -13,6 +13,8 @@ import type {
 } from '../../types/ipc';
 
 export const STATE_DELIMITER = '---STATE_JSON---';
+export const SCENE_PROMPT_OPEN_TAG = '<scene_prompt>';
+export const SCENE_PROMPT_CLOSE_TAG = '</scene_prompt>';
 
 const THOUGHT_TAG_PAIRS: ReadonlyArray<[string, string]> = [
   ['<|channel>thought', '<channel|>'],
@@ -44,6 +46,8 @@ const STRAY_CONTROL_TOKENS: ReadonlyArray<string> = [
 
 const ALL_NORMAL_MODE_TAGS: ReadonlyArray<string> = [
   ...THOUGHT_TAG_PAIRS.map(([open]) => open),
+  SCENE_PROMPT_OPEN_TAG,
+  SCENE_PROMPT_CLOSE_TAG,
   ...ORPHAN_CLOSE_TAGS,
   ...STRAY_CONTROL_TOKENS,
 ];
@@ -97,6 +101,40 @@ export interface FinishedStream {
   trailing_narrative: string;
   full_narrative: string;
   raw_state_json: string | null;
+  extracted_scene_prompt: string | null;
+}
+
+export function extractAndStripScenePrompt(raw: string): {
+  text: string;
+  scenePrompt: string | null;
+} {
+  let text = raw;
+  let extracted: string | null = null;
+
+  while (true) {
+    const lower = text.toLowerCase();
+    const openIdx = lower.indexOf(SCENE_PROMPT_OPEN_TAG);
+    if (openIdx === -1) break;
+    const afterOpen = openIdx + SCENE_PROMPT_OPEN_TAG.length;
+    const relClose = lower.indexOf(SCENE_PROMPT_CLOSE_TAG, afterOpen);
+    if (relClose !== -1) {
+      const inner = text.slice(afterOpen, relClose).replace(/\s+/g, ' ').trim();
+      if (inner) extracted = inner;
+      text = text.slice(0, openIdx) + text.slice(relClose + SCENE_PROMPT_CLOSE_TAG.length);
+    } else {
+      const inner = text.slice(afterOpen).replace(/\s+/g, ' ').trim();
+      if (inner) extracted = inner;
+      text = text.slice(0, openIdx);
+      break;
+    }
+  }
+
+  const lower = text.toLowerCase();
+  if (lower.includes(SCENE_PROMPT_CLOSE_TAG)) {
+    text = text.replace(/<\/scene_prompt>/gi, '');
+  }
+
+  return { text, scenePrompt: extracted };
 }
 
 export function stripThinkingBlocks(raw: string): string {
@@ -180,6 +218,9 @@ type StateScanResult =
 export class DelimitedStreamParser {
   private phase: 'narrative' | 'state_json' = 'narrative';
   private thoughtCloseTag: string | null = null;
+  private inScenePrompt = false;
+  private scenePromptAcc = '';
+  private scenePromptLatest: string | null = null;
   private thoughtBuf = '';
   private trimLeadingAfterThought = false;
   private pendingNarrative = '';
@@ -208,6 +249,30 @@ export class DelimitedStreamParser {
     let out = '';
 
     while (true) {
+      if (this.inScenePrompt) {
+        const lower = this.thoughtBuf.toLowerCase();
+        const idx = lower.indexOf(SCENE_PROMPT_CLOSE_TAG);
+        if (idx !== -1) {
+          if (idx > 0) this.scenePromptAcc += this.thoughtBuf.slice(0, idx);
+          const normalized = this.scenePromptAcc.replace(/\s+/g, ' ').trim();
+          if (normalized) this.scenePromptLatest = normalized;
+          this.scenePromptAcc = '';
+          this.thoughtBuf = this.thoughtBuf.slice(idx + SCENE_PROMPT_CLOSE_TAG.length);
+          this.inScenePrompt = false;
+          if (!this.fullNarrative && !this.pendingNarrative) {
+            this.trimLeadingAfterThought = true;
+          }
+          continue;
+        }
+        const keep = longestCiPrefixSuffix(this.thoughtBuf, [SCENE_PROMPT_CLOSE_TAG]);
+        const takeLen = this.thoughtBuf.length - keep;
+        if (takeLen > 0) {
+          this.scenePromptAcc += this.thoughtBuf.slice(0, takeLen);
+          this.thoughtBuf = this.thoughtBuf.slice(takeLen);
+        }
+        break;
+      }
+
       if (this.thoughtCloseTag !== null) {
         const lower = this.thoughtBuf.toLowerCase();
         const idx = lower.indexOf(this.thoughtCloseTag);
@@ -234,6 +299,14 @@ export class DelimitedStreamParser {
 
       const lower = this.thoughtBuf.toLowerCase();
       let nextOpen: { idx: number; tagLen: number; closeTag: string | null } | null = null;
+      const sceneOpenIdx = lower.indexOf(SCENE_PROMPT_OPEN_TAG);
+      if (sceneOpenIdx !== -1) {
+        nextOpen = {
+          idx: sceneOpenIdx,
+          tagLen: SCENE_PROMPT_OPEN_TAG.length,
+          closeTag: '__scene_prompt__',
+        };
+      }
       for (const [open, close] of THOUGHT_TAG_PAIRS) {
         const idx = lower.indexOf(open);
         if (idx !== -1 && (nextOpen === null || idx < nextOpen.idx)) {
@@ -250,7 +323,12 @@ export class DelimitedStreamParser {
       if (nextOpen) {
         if (nextOpen.idx > 0) out += this.thoughtBuf.slice(0, nextOpen.idx);
         this.thoughtBuf = this.thoughtBuf.slice(nextOpen.idx + nextOpen.tagLen);
-        if (nextOpen.closeTag) this.thoughtCloseTag = nextOpen.closeTag;
+        if (nextOpen.closeTag === '__scene_prompt__') {
+          this.scenePromptAcc = '';
+          this.inScenePrompt = true;
+        } else if (nextOpen.closeTag) {
+          this.thoughtCloseTag = nextOpen.closeTag;
+        }
         continue;
       }
 
@@ -335,6 +413,15 @@ export class DelimitedStreamParser {
 
   finish(): FinishedStream {
     let extraTrailing = '';
+    if (this.inScenePrompt) {
+      this.scenePromptAcc += this.thoughtBuf;
+      this.thoughtBuf = '';
+      const normalized = this.scenePromptAcc.replace(/\s+/g, ' ').trim();
+      if (normalized) this.scenePromptLatest = normalized;
+      this.scenePromptAcc = '';
+      this.inScenePrompt = false;
+    }
+
     if (this.thoughtCloseTag === null && this.thoughtBuf) {
       const leftover = this.thoughtBuf;
       this.thoughtBuf = '';
@@ -360,26 +447,34 @@ export class DelimitedStreamParser {
 
       const inline = splitInlineOrTrailingStateJson(this.fullNarrative);
       if (inline) {
+        const stripped = extractAndStripScenePrompt(inline.narrative);
         return {
           trailing_narrative: '',
-          full_narrative: inline.narrative,
+          full_narrative: stripped.text.trimEnd(),
           raw_state_json: inline.json || null,
+          extracted_scene_prompt: this.scenePromptLatest ?? stripped.scenePrompt,
         };
       }
 
+      const stripped = extractAndStripScenePrompt(this.fullNarrative);
       return {
-        trailing_narrative: trailing,
-        full_narrative: this.fullNarrative.trimEnd(),
+        trailing_narrative: stripped.text.trim() ? trailing : '',
+        full_narrative: stripped.text.trimEnd(),
         raw_state_json: null,
+        extracted_scene_prompt: this.scenePromptLatest ?? stripped.scenePrompt,
       };
     }
 
-    const cleanedRaw = stripThinkingBlocks(this.jsonBuffer);
+    const jsonStripped = extractAndStripScenePrompt(this.jsonBuffer);
+    const cleanedRaw = stripThinkingBlocks(jsonStripped.text);
     const cleaned = stripMarkdownJsonFences(cleanedRaw);
+    const narrStripped = extractAndStripScenePrompt(this.fullNarrative);
     return {
       trailing_narrative: extraTrailing,
-      full_narrative: this.fullNarrative.trimEnd(),
+      full_narrative: narrStripped.text.trimEnd(),
       raw_state_json: cleaned || null,
+      extracted_scene_prompt:
+        this.scenePromptLatest ?? jsonStripped.scenePrompt ?? narrStripped.scenePrompt,
     };
   }
 }

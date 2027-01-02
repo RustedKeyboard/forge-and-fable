@@ -10,6 +10,7 @@ on:
       - 'crates/rpg-net/**'
       - 'src-tauri/**'
       - 'src/**'
+      - 'native/sd-bridge/**'
       - 'scripts/cmake/hexagon-env.cmake'
       - 'package.json'
       - 'package-lock.json'
@@ -95,7 +96,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-android-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-android-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle.properties', 'src-tauri/gen/android/app/proguard-rules.pro', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-android-
 
@@ -242,6 +243,49 @@ jobs:
           done
           ls -lh "$JNILIBS_DIR"
 
+      - name: Build Android libforge_sd.so (stable-diffusion.cpp)
+        env:
+          GGML_HEXAGON: ''
+          CMAKE_PROJECT_INCLUDE: ''
+        run: |
+          UPSTREAM_DIR="native/sd-bridge/third_party/stable-diffusion.cpp"
+          SD_CPP_COMMIT="400a53052b71177602590abfb33f8a39829d7d0a"
+          if [ ! -f "${UPSTREAM_DIR}/CMakeLists.txt" ]; then
+            mkdir -p "$UPSTREAM_DIR"
+            git -C "$UPSTREAM_DIR" init
+            git -C "$UPSTREAM_DIR" remote add origin https://github.com/leejet/stable-diffusion.cpp.git
+            git -C "$UPSTREAM_DIR" fetch --depth 1 origin "$SD_CPP_COMMIT"
+            git -C "$UPSTREAM_DIR" checkout FETCH_HEAD
+            git -C "$UPSTREAM_DIR" submodule update --init --depth 1 ggml
+          fi
+
+          SD_BUILD_DIR="native/sd-bridge/build-android-arm64-v8a"
+          JNILIBS_DIR="src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNILIBS_DIR"
+
+          cmake -S native/sd-bridge -B "$SD_BUILD_DIR" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="android-${ANDROID_API_LEVEL}" \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_LLAMAFILE=OFF
+
+          cmake --build "$SD_BUILD_DIR" --target forge_sd --parallel
+
+          BUILT_SD=$(find "$SD_BUILD_DIR" -name 'libforge_sd.so' -type f | head -n 1)
+          if [ -z "$BUILT_SD" ] || [ ! -f "$BUILT_SD" ]; then
+            echo "ERROR: libforge_sd.so was not produced!" >&2
+            exit 1
+          fi
+
+          cp -f "$BUILT_SD" "${JNILIBS_DIR}/libforge_sd.so"
+          "${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "${JNILIBS_DIR}/libforge_sd.so"
+          ls -lh "${JNILIBS_DIR}/libforge_sd.so"
+
       - name: Build Android ARM64 APK via Tauri
         run: |
           chmod +x src-tauri/gen/android/gradlew
@@ -279,6 +323,37 @@ jobs:
             echo "ERROR: libforge_and_fable_lib.so missing from APK!" >&2
             exit 1
           }
+          echo "$APK_LIBS" | grep -q 'lib/arm64-v8a/libforge_sd.so' || {
+            echo "ERROR: libforge_sd.so missing from APK!" >&2
+            exit 1
+          }
+          echo "$APK_LIBS" | grep -q 'lib/arm64-v8a/libLiteRt.so' || {
+            echo "ERROR: libLiteRt.so missing from APK!" >&2
+            exit 1
+          }
+          echo "$APK_LIBS" | grep -q 'lib/arm64-v8a/libQnnHtp.so' || {
+            echo "ERROR: libQnnHtp.so missing from APK!" >&2
+            exit 1
+          }
+
+          TMP_SD_VERIFY=$(mktemp -d)
+          unzip -p "$APK_PATH" "lib/arm64-v8a/libforge_sd.so" > "${TMP_SD_VERIFY}/libforge_sd.so"
+          SD_EXPORTS=$(readelf -Ws "${TMP_SD_VERIFY}/libforge_sd.so" | awk '$5 == "GLOBAL" && $7 != "UND" {print $8}')
+          echo "  libforge_sd.so exported GLOBAL symbols:"
+          echo "$SD_EXPORTS"
+          echo "$SD_EXPORTS" | grep -q '^forge_sd_abi_version' || {
+            echo "ERROR: libforge_sd.so missing exported forge_sd_abi_version symbol!" >&2
+            exit 1
+          }
+          echo "$SD_EXPORTS" | grep -q '^forge_sd_generate' || {
+            echo "ERROR: libforge_sd.so missing exported forge_sd_generate symbol!" >&2
+            exit 1
+          }
+          if echo "$SD_EXPORTS" | grep -q '^ggml_'; then
+            echo "ERROR: libforge_sd.so leaked internal ggml_* symbols!" >&2
+            exit 1
+          fi
+          rm -rf "$TMP_SD_VERIFY"
 
           if [ "${ENABLE_HEXAGON}" = "true" ]; then
             TMP_VERIFY=$(mktemp -d)
@@ -334,7 +409,9 @@ jobs:
 
           - **Commit:** \`${{ github.sha }}\`
           - **Build type:** \`${{ env.BUILD_TYPE }}\`
-          - **Hexagon NPU enabled:** \`${{ env.ENABLE_HEXAGON }}\` (bundled \`libggml-htp-v73/v75/v79/v81.so\`, verified intact \`EM_HEXAGON\` ELFs)
+          - **Hexagon NPU LLM:** \`${{ env.ENABLE_HEXAGON }}\` (bundled \`libggml-htp-v73/v75/v79/v81.so\`, verified intact \`EM_HEXAGON\` ELFs)
+          - **Two-tier on-device art (Milestone 7):** QNN / Hexagon HTP via LiteRT 2.2.0 \`CompiledModel\` (\`libLiteRt.so\`, \`libQnnHtp.so\`) + \`ormbg.tflite\` RGBA cutout + \`ComputeArbiter\` single-model residency & preemption
+          - **Fallback diffusion:** Bundled symbol-isolated \`libforge_sd.so\` (\`stable-diffusion.cpp\`) for manual NPC portraits on non-flagship devices
           - **Install:** Download \`${{ steps.verify_apk.outputs.apk_name }}\` directly on your Snapdragon Android phone and sideload it.
           - **Verify NPU on device:** Open **Settings -> On-Device Models -> NPU & Inference Backend Verification** and check that \`libcdsprpc.so: OK\`, \`HTP Skels: Bundled\`, and \`ADSP_LIBRARY_PATH: Set\`.
           EOF

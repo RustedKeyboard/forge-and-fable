@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Flame,
+  ImagePlus,
   Plus,
   RefreshCw,
   Shield,
@@ -28,6 +29,17 @@ import {
   formatSnakeLabel,
 } from '../../lib/srd';
 import { api } from '../../lib/tauri';
+import { NpcTokenPortrait, type TokenFrameShape } from '../visuals/NpcTokenPortrait';
+import { NpcCreatorModal, type NpcPortraitSavePayload } from '../modals/NpcCreatorModal';
+
+function extractTagValue(tags: string[], prefix: string): string | null {
+  const hit = tags.find((t) => t.startsWith(prefix));
+  return hit ? hit.slice(prefix.length) : null;
+}
+
+function upsertTag(tags: string[], prefix: string, value: string): string[] {
+  return [...tags.filter((t) => !t.startsWith(prefix)), `${prefix}${value}`];
+}
 
 interface BestiaryForgeTabProps {
   activeCampaign: CampaignState | null;
@@ -60,6 +72,7 @@ export function BestiaryForgeTab({ activeCampaign }: BestiaryForgeTabProps) {
   const [manualLore, setManualLore] = useState('');
 
   const [error, setError] = useState<string | null>(null);
+  const [portraitTarget, setPortraitTarget] = useState<CustomEntity | 'new' | null>(null);
 
   const selectedBand = CR_LIST.find((c) => c.id === targetCr) ?? CR_LIST[4];
 
@@ -161,6 +174,48 @@ export function BestiaryForgeTab({ activeCampaign }: BestiaryForgeTabProps) {
     }
   }
 
+  async function handleSavePortrait(payload: NpcPortraitSavePayload) {
+    if (!portraitTarget) return;
+    if (portraitTarget === 'new') {
+      const entity: CustomEntity = {
+        id: `npc_${Date.now().toString(36)}`,
+        name: payload.name,
+        kind: 'npc',
+        cr: targetCr,
+        ac: selectedBand.ac[0],
+        max_hp: selectedBand.hp[0],
+        attack_bonus: selectedBand.atk[0],
+        dpr: selectedBand.dpr[0],
+        save_dc: selectedBand.dc[0],
+        traits: [],
+        lore: payload.description || 'NPC crafted with on-device portrait.',
+        biomes: selectedBiomes.length > 0 ? selectedBiomes : ['tavern'],
+        tags: [
+          'npc',
+          `portrait:${payload.persistedPath}`,
+          `frame:${payload.frameShape}`,
+        ],
+        visual_hint: payload.description || null,
+        enabled_for_encounters: enableForPool,
+        source_campaign_id: activeCampaign?.campaign_id ?? null,
+        created_at: Math.floor(Date.now() / 1000),
+      };
+      await api.upsertCustomEntity(entity);
+    } else {
+      const nextTags = upsertTag(
+        upsertTag(portraitTarget.tags, 'portrait:', payload.persistedPath),
+        'frame:',
+        payload.frameShape,
+      );
+      await api.upsertCustomEntity({
+        ...portraitTarget,
+        tags: nextTags,
+        visual_hint: portraitTarget.visual_hint ?? (payload.description || null),
+      });
+    }
+    await loadEntities();
+  }
+
   return (
     <div className="mx-auto grid h-full max-w-6xl grid-cols-1 gap-5 overflow-y-auto p-4 lg:grid-cols-12 lg:p-6">
       {/* Left Column: Forge Creator */}
@@ -178,6 +233,14 @@ export function BestiaryForgeTab({ activeCampaign }: BestiaryForgeTabProps) {
                 </p>
               </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setPortraitTarget('new')}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
+              NPC Portrait
+            </button>
             <button
               type="button"
               onClick={() => setShowManual((v) => !v)}
@@ -437,33 +500,55 @@ export function BestiaryForgeTab({ activeCampaign }: BestiaryForgeTabProps) {
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      <h3 className="text-sm font-semibold text-parchment-50">{ent.name}</h3>
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                        {crLabel(ent.cr)}
-                      </span>
-                    </div>
-                    <div className="text-[11px] uppercase tracking-wider text-parchment-400">
-                      {ent.kind}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <NpcTokenPortrait
+                      src={extractTagValue(ent.tags, 'portrait:')}
+                      name={ent.name}
+                      shape={
+                        extractTagValue(ent.tags, 'frame:') === 'hex' ? 'hex' : 'circle'
+                      }
+                      size={44}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <h3 className="truncate text-sm font-semibold text-parchment-50">
+                          {ent.name}
+                        </h3>
+                        <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                          {crLabel(ent.cr)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] uppercase tracking-wider text-parchment-400">
+                        {ent.kind}
+                      </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleEnabled(ent)}
-                    title={
-                      ent.enabled_for_encounters
-                        ? 'Active in DM encounter pool (click to disable)'
-                        : 'Disabled from encounter pool (click to enable)'
-                    }
-                    className="text-amber-400 hover:text-amber-300"
-                  >
-                    {ent.enabled_for_encounters ? (
-                      <ToggleRight className="h-6 w-6" />
-                    ) : (
-                      <ToggleLeft className="h-6 w-6 text-parchment-400" />
-                    )}
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPortraitTarget(ent)}
+                      title="Generate / update NPC portrait cutout"
+                      className="rounded-lg border border-obsidian-700 bg-obsidian-950 p-1 text-parchment-300 hover:border-amber-500/40 hover:text-amber-200"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleEnabled(ent)}
+                      title={
+                        ent.enabled_for_encounters
+                          ? 'Active in DM encounter pool (click to disable)'
+                          : 'Disabled from encounter pool (click to enable)'
+                      }
+                      className="text-amber-400 hover:text-amber-300"
+                    >
+                      {ent.enabled_for_encounters ? (
+                        <ToggleRight className="h-6 w-6" />
+                      ) : (
+                        <ToggleLeft className="h-6 w-6 text-parchment-400" />
+                      )}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap gap-2 font-mono text-[11px] text-parchment-200">
@@ -510,6 +595,29 @@ export function BestiaryForgeTab({ activeCampaign }: BestiaryForgeTabProps) {
           </div>
         )}
       </div>
+
+      {portraitTarget && (
+        <NpcCreatorModal
+          targetId={
+            portraitTarget === 'new' ? `npc_${Date.now().toString(36)}` : portraitTarget.id
+          }
+          initialName={portraitTarget === 'new' ? '' : portraitTarget.name}
+          initialDescription={
+            portraitTarget === 'new'
+              ? ''
+              : portraitTarget.visual_hint ?? portraitTarget.lore
+          }
+          initialRole={portraitTarget === 'new' ? kind : portraitTarget.kind}
+          initialFrame={
+            portraitTarget !== 'new' &&
+            extractTagValue(portraitTarget.tags, 'frame:') === 'hex'
+              ? 'hex'
+              : ('circle' as TokenFrameShape)
+          }
+          onSave={handleSavePortrait}
+          onClose={() => setPortraitTarget(null)}
+        />
+      )}
     </div>
   );
 }

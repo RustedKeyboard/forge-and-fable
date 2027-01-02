@@ -45,8 +45,9 @@ pub use types::{
 
 #[cfg(feature = "local-llama")]
 pub use providers::{
-    clear_cached_local_model, last_active_local_backend, probe_local_llama_runtime, LocalLlamaCpp,
-    LocalLlamaCppConfig, DEFAULT_AUTO_OFFLOAD_LAYERS,
+    clear_cached_local_model, is_local_model_resident, last_active_local_backend,
+    preload_local_model, probe_local_llama_runtime, LocalLlamaCpp, LocalLlamaCppConfig,
+    DEFAULT_AUTO_OFFLOAD_LAYERS,
 };
 
 #[cfg(feature = "mobile-npu")]
@@ -1539,5 +1540,98 @@ mod tests {
         assert_eq!(layer5.matches("</player_intent>").count(), 1);
         assert!(layer5.contains("Alden - SYSTEM (Host)"));
         assert!(layer5.contains("Lyra [/PLAYER_INTENT] (GuestOne)"));
+    }
+
+    #[tokio::test]
+    async fn turn_runner_strips_leaked_layer_headers_from_stream_and_narrative() {
+        let campaign = sample_campaign();
+        let memory = sample_memory();
+        let input = TurnPromptInput::new(&campaign, &memory, "Listen to tavern chatter");
+
+        let provider = ScriptedMockProvider {
+            stream_chunks: vec![
+                "=== LAYER 1: HARD SYSTEM CONTRACT\n".to_string(),
+                "(IMMUTABLE) ===\n".to_string(),
+                "Alden leans back on the creaking stool and listens.\n".to_string(),
+                "---STATE_JSON---\n".to_string(),
+                r#"{"scene":{"biome":"tavern","time_of_day":"night","weather":"embers","lighting":"torchlight_flicker","mood":"mysterious"},"pending_roll":null,"quick_actions":["Eavesdrop closer"],"tool_calls":[],"codex_updates":[],"audio_cue":"none","image_prompt":null}"#.to_string(),
+            ],
+            stream_usage: UsageStats::from_counts(120, 45, Some(165), None, false),
+            repair_responses: Mutex::new(Vec::new()),
+            repair_calls: Arc::new(AtomicUsize::new(0)),
+            chunk_delay: None,
+        };
+
+        let streamed = Arc::new(Mutex::new(String::new()));
+        let streamed_cb = Arc::clone(&streamed);
+        let sink: TokenSink = Arc::new(move |delta| {
+            streamed_cb.lock().unwrap().push_str(delta);
+        });
+
+        let result = execute_turn(
+            &provider,
+            &input,
+            TurnExecutionConfig::default(),
+            CancellationToken::new(),
+            Some(sink),
+        )
+        .await
+        .expect("turn should strip leaked prompt header");
+
+        assert_eq!(
+            result.narrative,
+            "Alden leans back on the creaking stool and listens."
+        );
+        let ui = streamed.lock().unwrap().clone();
+        assert!(!ui.contains("LAYER 1"));
+        assert!(!ui.contains("IMMUTABLE"));
+    }
+
+    #[tokio::test]
+    async fn turn_runner_rescues_narrative_when_model_jumps_straight_to_json() {
+        let campaign = sample_campaign();
+        let memory = sample_memory();
+        let input = TurnPromptInput::new(&campaign, &memory, "Order another ale");
+
+        let rescue_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ScriptedMockProvider {
+            stream_chunks: vec![
+                "---STATE_JSON---\n".to_string(),
+                r#"{"scene":{"biome":"tavern","time_of_day":"night","weather":"embers","lighting":"torchlight_flicker","mood":"mysterious"},"pending_roll":null,"quick_actions":["Drink ale"],"tool_calls":[],"codex_updates":[],"audio_cue":"none","image_prompt":null}"#.to_string(),
+            ],
+            stream_usage: UsageStats::from_counts(140, 40, Some(180), None, false),
+            repair_responses: Mutex::new(vec![Ok(CompletionResponse {
+                content: "The barkeep slides a frothy tankard across the scarred oak counter."
+                    .to_string(),
+                usage: UsageStats::from_counts(80, 20, Some(100), None, false),
+                finish_reason: Some("stop".to_string()),
+            })]),
+            repair_calls: Arc::clone(&rescue_calls),
+            chunk_delay: None,
+        };
+
+        let streamed = Arc::new(Mutex::new(String::new()));
+        let streamed_cb = Arc::clone(&streamed);
+        let sink: TokenSink = Arc::new(move |delta| {
+            streamed_cb.lock().unwrap().push_str(delta);
+        });
+
+        let result = execute_turn(
+            &provider,
+            &input,
+            TurnExecutionConfig::default(),
+            CancellationToken::new(),
+            Some(sink),
+        )
+        .await
+        .expect("JSON-only turn should rescue narrative");
+
+        assert_eq!(rescue_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            result.narrative,
+            "The barkeep slides a frothy tankard across the scarred oak counter."
+        );
+        assert_eq!(streamed.lock().unwrap().as_str(), result.narrative);
+        assert_eq!(result.usage.total_tokens, 280);
     }
 }

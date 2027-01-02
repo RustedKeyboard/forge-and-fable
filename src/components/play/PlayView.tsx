@@ -40,6 +40,7 @@ interface PlayViewProps {
   activeDiceRoll?: ActiveDiceRoll | null;
   aiArtEnabled?: boolean;
   aiArt?: SceneArtResponse | null;
+  onDeviceArtUrl?: string | null;
   aiArtLoading?: boolean;
   aiArtError?: string | null;
   onGenerateAiArt?: (forceRegenerate?: boolean) => void;
@@ -91,6 +92,7 @@ export function PlayView({
   activeDiceRoll = null,
   aiArtEnabled = false,
   aiArt = null,
+  onDeviceArtUrl = null,
   aiArtLoading = false,
   aiArtError = null,
   onGenerateAiArt,
@@ -224,6 +226,7 @@ export function PlayView({
         graphicsModular={graphicsModular}
         aiArtEnabled={isGuest ? false : aiArtEnabled}
         aiArt={aiArt}
+        onDeviceArtUrl={isGuest ? null : onDeviceArtUrl}
         aiArtLoading={isGuest ? false : aiArtLoading}
         aiArtError={isGuest ? null : aiArtError}
         onGenerateAiArt={isGuest ? undefined : onGenerateAiArt}
@@ -376,23 +379,41 @@ export function PlayView({
         {/* Latest Adjudication / Parse Warnings */}
         {!isStreaming &&
           (lastEngineNotes.length > 0 || lastRejectedTools.length > 0 || lastParseWarning) && (
-            <div className="rounded-lg border border-obsidian-700 bg-obsidian-950/80 p-3 text-xs space-y-1.5">
-              {lastEngineNotes.map((note, i) => (
-                <div key={i} className="text-emerald-300 font-mono">
-                  • {note}
+            <div className="space-y-1.5 text-xs">
+              {lastEngineNotes.length > 0 && (
+                <div className="rounded-lg border border-obsidian-700 bg-obsidian-950/80 p-3 space-y-1">
+                  {lastEngineNotes.map((note, i) => (
+                    <div key={i} className="text-emerald-300 font-mono">
+                      • {note}
+                    </div>
+                  ))}
                 </div>
-              ))}
-              {lastRejectedTools.map((rej, i) => (
-                <div key={i} className="flex items-center gap-1.5 text-amber-300 font-mono">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  <span>Clamped / Rejected: {rej}</span>
-                </div>
-              ))}
-              {lastParseWarning && (
-                <div className="text-amber-300">
-                  <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />
-                  {lastParseWarning}
-                </div>
+              )}
+              {(lastRejectedTools.length > 0 || lastParseWarning) && (
+                <details className="rounded-lg border border-obsidian-800 bg-obsidian-950/60 px-3 py-2 text-[11px] text-parchment-400">
+                  <summary className="cursor-pointer select-none font-mono text-parchment-400 hover:text-parchment-200">
+                    Rules engine ignored{' '}
+                    {lastRejectedTools.length + (lastParseWarning ? 1 : 0)}{' '}
+                    model{' '}
+                    {lastRejectedTools.length + (lastParseWarning ? 1 : 0) === 1
+                      ? 'note'
+                      : 'notes'}
+                  </summary>
+                  <div className="mt-2 space-y-1 font-mono text-amber-300/90">
+                    {lastRejectedTools.map((rej, i) => (
+                      <div key={i} className="flex items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{rej}</span>
+                      </div>
+                    ))}
+                    {lastParseWarning && (
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{lastParseWarning}</span>
+                      </div>
+                    )}
+                  </div>
+                </details>
               )}
             </div>
           )}
@@ -438,7 +459,7 @@ export function PlayView({
       )}
 
       {/* Bottom Controls Deck */}
-      <div className="border-t border-obsidian-800 bg-obsidian-900/95 px-4 py-3 space-y-2.5">
+      <div className="sm-safe-bottom border-t border-obsidian-800 bg-obsidian-900/95 px-4 py-3 space-y-2.5">
         {/* Multiplayer Party Intent Bar */}
         {isMultiplayer &&
           multiplayerStatus &&

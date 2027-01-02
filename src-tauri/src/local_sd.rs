@@ -40,6 +40,16 @@ fn local_sd_lock() -> &'static Mutex<()> {
 pub enum LocalImageModelKind {
     Checkpoint,
     Taesd,
+    BgRemover,
+    QnnPack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackFileSpec {
+    pub filename: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +83,10 @@ pub struct LocalImageModelSpec {
     pub sha256: Option<String>,
     pub verify_from_hf_api: bool,
     pub strengths: String,
+    #[serde(default)]
+    pub target_subdir: Option<String>,
+    #[serde(default)]
+    pub pack_files: Vec<PackFileSpec>,
 }
 
 impl LocalImageModelSpec {
@@ -96,6 +110,104 @@ impl LocalImageModelSpec {
             verify_from_hf_api: self.verify_from_hf_api,
             strengths: self.strengths.clone(),
         }
+    }
+
+    /// Resolves the pack directory for multi-file `QnnPack` entries under `models_dir`.
+    pub fn resolve_pack_dir(&self, models_dir: &Path) -> PathBuf {
+        if let Some(ref sub) = self.target_subdir {
+            let clean = sub.trim().trim_matches(['/', '\\']);
+            if !clean.is_empty() && !clean.contains("..") {
+                return models_dir.join(clean);
+            }
+        }
+        models_dir.join("qnn").join(&self.id)
+    }
+
+    /// Builds a `MobileModelSpec` targeting one component file inside a multi-file `QnnPack`.
+    pub fn file_download_spec(&self, file: &PackFileSpec, idx: usize) -> MobileModelSpec {
+        MobileModelSpec {
+            id: format!("{}::{}", self.id, file.filename),
+            rank: idx as u32 + 1,
+            name: format!("{} ({})", self.name, file.filename),
+            repo: infer_hf_repo_from_url(&file.download_url).unwrap_or_else(|| self.repo.clone()),
+            filename: file.filename.clone(),
+            download_url: normalize_download_url(&file.download_url),
+            format: self.format.clone(),
+            quantization: self.quantization.clone(),
+            runtime: self.runtime.clone(),
+            approx_size_mb: self.approx_size_mb,
+            min_free_disk_mb: self.min_free_disk_mb,
+            recommended_ctx: self.recommended_width,
+            sha256: file.sha256.clone(),
+            verify_from_hf_api: self.verify_from_hf_api,
+            strengths: self.strengths.clone(),
+        }
+    }
+}
+
+fn infer_hf_repo_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://huggingface.co/")?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() {
+        None
+    } else {
+        Some(format!("{owner}/{repo}"))
+    }
+}
+
+/// Inspects install state for either a single-file image artifact (`Checkpoint`, `Taesd`, `BgRemover`)
+/// or a multi-file `QnnPack` directory containing `pack_files` + `manifest.json`.
+pub fn inspect_image_model_install_status(
+    models_dir: &Path,
+    spec: &LocalImageModelSpec,
+) -> ModelInstallStatus {
+    if spec.pack_files.is_empty() {
+        return inspect_model_install_status(models_dir, &spec.to_mobile_download_spec());
+    }
+
+    let pack_dir = spec.resolve_pack_dir(models_dir);
+    let mut installed_count = 0usize;
+    let mut total_installed_bytes = 0u64;
+    let mut partial_bytes = 0u64;
+    let mut all_verified = true;
+
+    for (idx, pf) in spec.pack_files.iter().enumerate() {
+        let dl_spec = spec.file_download_spec(pf, idx);
+        match inspect_model_install_status(&pack_dir, &dl_spec) {
+            ModelInstallStatus::Installed {
+                file_size_bytes,
+                verified,
+                ..
+            } => {
+                installed_count += 1;
+                total_installed_bytes = total_installed_bytes.saturating_add(file_size_bytes);
+                all_verified &= verified;
+            }
+            ModelInstallStatus::Partial {
+                downloaded_bytes, ..
+            } => {
+                partial_bytes = partial_bytes.saturating_add(downloaded_bytes);
+            }
+            ModelInstallStatus::NotDownloaded => {}
+        }
+    }
+
+    if installed_count == spec.pack_files.len() {
+        ModelInstallStatus::Installed {
+            file_path: pack_dir.to_string_lossy().to_string(),
+            file_size_bytes: total_installed_bytes,
+            verified_sha256: None,
+            verified: all_verified,
+        }
+    } else if installed_count > 0 || partial_bytes > 0 {
+        ModelInstallStatus::Partial {
+            downloaded_bytes: total_installed_bytes.saturating_add(partial_bytes),
+            total_bytes: Some(spec.approx_size_mb.saturating_mul(1024 * 1024)),
+        }
+    } else {
+        ModelInstallStatus::NotDownloaded
     }
 }
 
@@ -142,6 +254,17 @@ pub fn load_local_image_model_catalog() -> Result<LocalImageModelCatalog, AppErr
                 Some(normalized)
             };
         }
+        for pf in &mut model.pack_files {
+            pf.download_url = normalize_download_url(&pf.download_url);
+            if let Some(ref hash) = pf.sha256 {
+                let normalized = hash.trim().to_ascii_lowercase();
+                pf.sha256 = if normalized.is_empty() {
+                    None
+                } else {
+                    Some(normalized)
+                };
+            }
+        }
     }
     Ok(catalog)
 }
@@ -172,8 +295,7 @@ pub fn build_local_image_models_report(
 
     let mut models = Vec::with_capacity(catalog.models.len());
     for spec in catalog.models {
-        let dl_spec = spec.to_mobile_download_spec();
-        let install_status = inspect_model_install_status(models_dir, &dl_spec);
+        let install_status = inspect_image_model_install_status(models_dir, &spec);
 
         let min_ram_mb = u64::from(spec.min_ram_gb)
             .saturating_mul(1024)
@@ -190,13 +312,16 @@ pub fn build_local_image_models_report(
             ModelInstallStatus::NotDownloaded => hardware.free_disk_mb >= spec.min_free_disk_mb,
         };
 
-        let active_target = match spec.kind {
-            LocalImageModelKind::Checkpoint => active_checkpoint_path,
-            LocalImageModelKind::Taesd => active_taesd_path,
-        };
-        let is_active = match (&install_status, active_target) {
-            (ModelInstallStatus::Installed { file_path, .. }, Some(active)) => {
-                Path::new(file_path) == Path::new(active)
+        let is_active = match (spec.kind, &install_status) {
+            (LocalImageModelKind::Checkpoint, ModelInstallStatus::Installed { file_path, .. }) => {
+                active_checkpoint_path.is_some_and(|active| Path::new(file_path) == Path::new(active))
+            }
+            (LocalImageModelKind::Taesd, ModelInstallStatus::Installed { file_path, .. }) => {
+                active_taesd_path.is_some_and(|active| Path::new(file_path) == Path::new(active))
+            }
+            (LocalImageModelKind::BgRemover, ModelInstallStatus::Installed { .. }) => true,
+            (LocalImageModelKind::QnnPack, ModelInstallStatus::Installed { file_path, .. }) => {
+                active_checkpoint_path.is_some_and(|active| Path::new(file_path) == Path::new(active))
             }
             _ => false,
         };
@@ -262,24 +387,62 @@ struct LoadedSdLibrary {
     backend_info: String,
 }
 
-fn candidate_library_paths(models_dir: &Path) -> Vec<PathBuf> {
+fn candidate_library_paths_with_env(
+    models_dir: &Path,
+    explicit_lib_path: Option<&str>,
+    native_lib_dir: Option<&str>,
+    adsp_library_path: Option<&str>,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(env_path) = std::env::var("FORGE_SD_LIB_PATH") {
-        let trimmed = env_path.trim();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(raw) = explicit_lib_path {
+        let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            candidates.push(PathBuf::from(trimmed));
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(raw) = native_lib_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed).join(FORGE_SD_LIB_FILENAME));
+        }
+    }
+    if let Some(raw) = adsp_library_path {
+        for seg in raw.split([';', ':']) {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                push_unique(PathBuf::from(trimmed).join(FORGE_SD_LIB_FILENAME));
+                break;
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(FORGE_SD_LIB_FILENAME));
-            candidates.push(dir.join("native").join(FORGE_SD_LIB_FILENAME));
+            push_unique(dir.join(FORGE_SD_LIB_FILENAME));
+            push_unique(dir.join("native").join(FORGE_SD_LIB_FILENAME));
         }
     }
-    candidates.push(models_dir.join(FORGE_SD_LIB_FILENAME));
+    push_unique(models_dir.join(FORGE_SD_LIB_FILENAME));
     // Fallback to OS / Android APK nativeLibraryDir search path (e.g. `dlopen("libforge_sd.so")`).
-    candidates.push(PathBuf::from(FORGE_SD_LIB_FILENAME));
+    push_unique(PathBuf::from(FORGE_SD_LIB_FILENAME));
     candidates
+}
+
+fn candidate_library_paths(models_dir: &Path) -> Vec<PathBuf> {
+    let explicit = std::env::var("FORGE_SD_LIB_PATH").ok();
+    let native_dir = std::env::var("FORGE_SD_NATIVE_LIB_DIR").ok();
+    let adsp_path = std::env::var("ADSP_LIBRARY_PATH").ok();
+    candidate_library_paths_with_env(
+        models_dir,
+        explicit.as_deref(),
+        native_dir.as_deref(),
+        adsp_path.as_deref(),
+    )
 }
 
 /// Opens the isolated `libforge_sd` dynamic library using `RTLD_LOCAL` on Unix/Android so its
@@ -666,4 +829,122 @@ pub async fn generate_local_scene_art_png(
     .map_err(|e| AppError::ImageArt(format!("local SD worker task failed: {e}")))??;
 
     Ok((png_bytes, "image/png".to_string()))
+}
+
+/// Runs isolated `stable-diffusion.cpp` inference with explicit parameters and writes the PNG
+/// atomically to `output_path`. Used by `ComputeArbiter` (`evict_llm = false` since the arbiter
+/// already owns HTP0/RAM eviction & restoration).
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_local_art_to_file(
+    cfg: &ImageArtSettings,
+    models_dir: &Path,
+    prompt: &str,
+    negative_prompt: &str,
+    width: u32,
+    height: u32,
+    steps: u32,
+    seed: i64,
+    vae_tiling: bool,
+    evict_llm: bool,
+    output_path: &Path,
+    cancel: CancellationToken,
+) -> Result<PathBuf, AppError> {
+    let model_path = cfg
+        .local_model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            AppError::ImageArt(
+                "No on-device diffusion checkpoint selected. Download & activate SD-Turbo in Settings → Audio & Art."
+                    .into(),
+            )
+        })?;
+
+    let taesd_path = cfg
+        .local_taesd_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let models_dir_owned = models_dir.to_path_buf();
+    let prompt_owned = prompt.to_string();
+    let negative_owned = negative_prompt.to_string();
+    let cfg_scale = cfg.cfg_scale;
+    let out_owned = output_path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let png_bytes = run_blocking_local_sd(
+            &models_dir_owned,
+            &model_path,
+            taesd_path.as_deref(),
+            &prompt_owned,
+            &negative_owned,
+            width,
+            height,
+            steps,
+            cfg_scale,
+            seed,
+            vae_tiling,
+            evict_llm,
+            &cancel,
+        )?;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        if let Some(parent) = out_owned.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_path = out_owned.with_extension("png.tmp");
+        std::fs::write(&tmp_path, &png_bytes)?;
+        std::fs::rename(&tmp_path, &out_owned)?;
+        Ok(out_owned)
+    })
+    .await
+    .map_err(|e| AppError::ImageArt(format!("local SD worker task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_library_paths_prioritizes_explicit_and_android_native_dirs() {
+        let models_dir = Path::new("/data/user/0/com.forgeandfable.app/files/models");
+        let paths = candidate_library_paths_with_env(
+            models_dir,
+            Some("/custom/libforge_sd.so"),
+            Some("/data/app/com.forgeandfable.app/lib/arm64"),
+            Some("/data/app/com.forgeandfable.app/lib/arm64;/vendor/lib/rfsa/adsp"),
+        );
+
+        assert_eq!(paths[0], PathBuf::from("/custom/libforge_sd.so"));
+        assert_eq!(
+            paths[1],
+            PathBuf::from("/data/app/com.forgeandfable.app/lib/arm64").join(FORGE_SD_LIB_FILENAME)
+        );
+        // Duplicate first segment from ADSP_LIBRARY_PATH is deduplicated cleanly.
+        assert!(paths.contains(&models_dir.join(FORGE_SD_LIB_FILENAME)));
+        assert_eq!(paths.last(), Some(&PathBuf::from(FORGE_SD_LIB_FILENAME)));
+    }
+
+    #[test]
+    fn candidate_library_paths_falls_back_to_adsp_library_path_first_segment() {
+        let models_dir = Path::new("/tmp/models");
+        let paths = candidate_library_paths_with_env(
+            models_dir,
+            None,
+            None,
+            Some("/data/app/~~abc/lib/arm64;/vendor/lib/rfsa/adsp"),
+        );
+
+        assert_eq!(
+            paths[0],
+            PathBuf::from("/data/app/~~abc/lib/arm64").join(FORGE_SD_LIB_FILENAME)
+        );
+    }
 }

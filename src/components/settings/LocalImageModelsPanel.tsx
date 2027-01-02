@@ -197,7 +197,11 @@ export function LocalImageModelsPanel({
       onStatusMessage(
         entry.spec.kind === 'taesd'
           ? `Enabled ${entry.spec.name} for fast low-RAM VAE decoding.`
-          : `Activated ${entry.spec.name} for 100% offline on-device scene painting.`,
+          : entry.spec.kind === 'bg_remover'
+            ? `${entry.spec.name} is ready for LiteRT GPU portrait cutouts.`
+            : entry.spec.kind === 'qnn_pack'
+              ? `Activated ${entry.spec.name} for QNN HTP NPU art generation.`
+              : `Activated ${entry.spec.name} for 100% offline on-device scene painting.`,
       );
       await loadReport();
     } catch (err) {
@@ -315,7 +319,13 @@ export function LocalImageModelsPanel({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-semibold text-parchment-50">{spec.name}</span>
                     <span className="rounded bg-obsidian-800 px-1.5 py-0.5 font-mono text-[10px] text-parchment-300">
-                      {spec.kind === 'taesd' ? 'Tiny VAE' : spec.quantization}
+                      {spec.kind === 'taesd'
+                        ? 'Tiny VAE'
+                        : spec.kind === 'bg_remover'
+                          ? 'Cutout CNN'
+                          : spec.kind === 'qnn_pack'
+                            ? 'QNN Pack'
+                            : spec.quantization}
                     </span>
                     {entry.is_active && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
@@ -425,7 +435,13 @@ export function LocalImageModelsPanel({
                           className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-obsidian-950 hover:bg-amber-400 disabled:opacity-40"
                         >
                           <CheckCircle2 className="h-3 w-3" />
-                          {spec.kind === 'taesd' ? 'Enable TAESD' : 'Use Checkpoint'}
+                          {spec.kind === 'taesd'
+                            ? 'Enable TAESD'
+                            : spec.kind === 'bg_remover'
+                              ? 'Enable Cutout'
+                              : spec.kind === 'qnn_pack'
+                                ? 'Use QNN Pack'
+                                : 'Use Checkpoint'}
                         </button>
                       )}
                       <button

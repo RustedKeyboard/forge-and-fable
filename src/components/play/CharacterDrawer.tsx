@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Coins,
   Heart,
+  ImagePlus,
   Plus,
   Search,
   Shield,
@@ -43,6 +44,8 @@ import { ConditionPill } from '../shared/ConditionPill';
 import { ItemRenderer } from '../visuals/ItemRenderer';
 import { ItemInspectModal } from '../visuals/ItemInspectModal';
 import { ELEMENTAL_SHADERS, RARITY_SHADERS } from '../visuals/itemPalettes';
+import { NpcTokenPortrait, type TokenFrameShape } from '../visuals/NpcTokenPortrait';
+import { NpcCreatorModal, type NpcPortraitSavePayload } from '../modals/NpcCreatorModal';
 
 interface CharacterDrawerProps {
   campaign: CampaignState;
@@ -76,6 +79,7 @@ export function CharacterDrawer({
   const [newCodexSummary, setNewCodexSummary] = useState('');
   const [savingCodex, setSavingCodex] = useState(false);
   const [inspectedItem, setInspectedItem] = useState<Item | null>(null);
+  const [portraitTarget, setPortraitTarget] = useState<CodexEntry | 'new' | null>(null);
 
   const sheet =
     campaign.party.find((p) => p.id === activeCharacterId) ?? campaign.party[0];
@@ -91,6 +95,7 @@ export function CharacterDrawer({
   const readyToLevel = canCharacterLevelUp(sheet);
   const classInfo = getClassInfo(sheet.class);
   const speciesInfo = getSpeciesInfo(sheet.species);
+  const isMobileOverlay = Boolean(onCloseMobile);
 
   const filteredCodex = codex.filter((entry) => {
     if (codexCategory !== 'all' && entry.category !== codexCategory) return false;
@@ -132,10 +137,49 @@ export function CharacterDrawer({
     }
   }
 
+  async function handleSavePortrait(payload: NpcPortraitSavePayload) {
+    if (!portraitTarget) return;
+    if (portraitTarget === 'new') {
+      const slug = payload.name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_') || 'npc';
+      await onUpsertCodex({
+        id: `codex_npc_${slug}_${Date.now().toString(36)}`,
+        campaign_id: campaign.campaign_id,
+        category: 'npc',
+        name: payload.name,
+        summary: payload.description || 'NPC with generated token portrait.',
+        tags: ['portrait'],
+        status: 'active',
+        first_seen_turn: campaign.turn_index,
+        last_updated_turn: campaign.turn_index,
+        metadata: {
+          portrait_path: payload.persistedPath,
+          token_frame: payload.frameShape,
+        },
+      });
+    } else {
+      await onUpsertCodex({
+        ...portraitTarget,
+        last_updated_turn: campaign.turn_index,
+        metadata: {
+          ...portraitTarget.metadata,
+          portrait_path: payload.persistedPath,
+          token_frame: payload.frameShape,
+        },
+      });
+    }
+  }
+
   return (
     <aside className="flex h-full flex-col border-l border-obsidian-700/80 bg-obsidian-900/95">
       {/* Drawer Header & Party Selector */}
-      <div className="flex items-center justify-between gap-2 border-b border-obsidian-700/80 px-3.5 py-2.5">
+      <div
+        className={`flex items-center justify-between gap-2 border-b border-obsidian-700/80 px-3.5 py-2.5 ${
+          isMobileOverlay ? 'safe-top safe-right' : ''
+        }`}
+      >
         <div className="flex items-center gap-2 min-w-0">
           {campaign.party.length > 1 ? (
             <select
@@ -166,7 +210,7 @@ export function CharacterDrawer({
           <button
             type="button"
             onClick={onCloseMobile}
-            className="rounded-lg p-1 text-parchment-400 hover:bg-obsidian-800 hover:text-parchment-100 lg:hidden"
+            className="touch-target flex items-center justify-center rounded-lg p-1.5 text-parchment-400 hover:bg-obsidian-800 hover:text-parchment-100 lg:hidden"
             aria-label="Close drawer"
           >
             <X className="h-4 w-4" />
@@ -175,7 +219,11 @@ export function CharacterDrawer({
       </div>
 
       {/* Sub-Tabs */}
-      <div className="grid grid-cols-3 border-b border-obsidian-700/80 bg-obsidian-950/60 p-1 text-xs">
+      <div
+        className={`grid grid-cols-3 border-b border-obsidian-700/80 bg-obsidian-950/60 p-1 text-xs ${
+          isMobileOverlay ? 'safe-right' : ''
+        }`}
+      >
         {(
           [
             { id: 'character', label: 'Hero', icon: User },
@@ -200,7 +248,11 @@ export function CharacterDrawer({
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+      <div
+        className={`flex-1 overflow-y-auto p-3.5 space-y-4 ${
+          isMobileOverlay ? 'safe-bottom-lg safe-right' : ''
+        }`}
+      >
         {tab === 'character' && (
           <>
             {/* Vitals Grid */}
@@ -543,14 +595,24 @@ export function CharacterDrawer({
                   />
                 </div>
                 {!isGuest && (
-                  <button
-                    type="button"
-                    onClick={() => setAddingCodex((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Add
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setPortraitTarget('new')}
+                      title="Create NPC Portrait"
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAddingCodex((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -641,27 +703,60 @@ export function CharacterDrawer({
                     No matching codex entries.
                   </p>
                 ) : (
-                  filteredCodex.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="rounded-lg border border-obsidian-700/80 bg-obsidian-950/60 p-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-parchment-100">
-                          {entry.name}
-                        </span>
-                        <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-parchment-300">
-                          {entry.category}
-                        </span>
+                  filteredCodex.map((entry) => {
+                    const portraitPath =
+                      typeof entry.metadata?.portrait_path === 'string'
+                        ? entry.metadata.portrait_path
+                        : null;
+                    const frameShape: TokenFrameShape =
+                      entry.metadata?.token_frame === 'hex' ? 'hex' : 'circle';
+                    return (
+                      <div
+                        key={entry.id}
+                        className="rounded-lg border border-obsidian-700/80 bg-obsidian-950/60 p-2.5"
+                      >
+                        <div className="flex items-start gap-2.5">
+                          {(portraitPath || entry.category === 'npc') && (
+                            <NpcTokenPortrait
+                              src={portraitPath}
+                              name={entry.name}
+                              shape={frameShape}
+                              size={38}
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-semibold text-parchment-100">
+                                {entry.name}
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {!isGuest && entry.category === 'npc' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPortraitTarget(entry)}
+                                    title="Generate NPC portrait cutout"
+                                    className="rounded border border-obsidian-700 bg-obsidian-900 p-0.5 text-parchment-300 hover:border-amber-500/40 hover:text-amber-200"
+                                  >
+                                    <ImagePlus className="h-3 w-3" />
+                                  </button>
+                                )}
+                                <span className="rounded bg-obsidian-800 px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-parchment-300">
+                                  {entry.category}
+                                </span>
+                              </div>
+                            </div>
+                            <p className="mt-1 text-xs leading-relaxed text-parchment-300">
+                              {entry.summary}
+                            </p>
+                            <div className="mt-1.5 text-[10px] text-parchment-400">
+                              Turn {entry.first_seen_turn} → {entry.last_updated_turn} ·{' '}
+                              {entry.status}
+                            </div>
+                          </div>
+                        </div>
                       </div>
-                      <p className="mt-1 text-xs leading-relaxed text-parchment-300">
-                        {entry.summary}
-                      </p>
-                      <div className="mt-1.5 text-[10px] text-parchment-400">
-                        Turn {entry.first_seen_turn} → {entry.last_updated_turn} · {entry.status}
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -678,6 +773,24 @@ export function CharacterDrawer({
             inspectedItem.id === sheet.equipped_shield_id
           }
           onClose={() => setInspectedItem(null)}
+        />
+      )}
+
+      {portraitTarget && (
+        <NpcCreatorModal
+          targetId={
+            portraitTarget === 'new' ? `codex_npc_${Date.now().toString(36)}` : portraitTarget.id
+          }
+          initialName={portraitTarget === 'new' ? '' : portraitTarget.name}
+          initialDescription={portraitTarget === 'new' ? '' : portraitTarget.summary}
+          initialRole="npc"
+          initialFrame={
+            portraitTarget !== 'new' && portraitTarget.metadata?.token_frame === 'hex'
+              ? 'hex'
+              : 'circle'
+          }
+          onSave={handleSavePortrait}
+          onClose={() => setPortraitTarget(null)}
         />
       )}
     </aside>

@@ -73,8 +73,16 @@ android {
         }
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    androidResources {
+        noCompress += listOf("tflite", "bin")
+    }
+    sourceSets {
+        getByName("main") {
+            java.srcDir("src/main/kotlin")
+        }
     }
     buildFeatures {
         buildConfig = true
@@ -87,13 +95,15 @@ android {
             useLegacyPackaging = true
             // Hexagon DSP skels are EM_HEXAGON ELFs and must not be stripped by ARM64 llvm-strip.
             keepDebugSymbols.add("**/libggml-htp-*.so")
+            keepDebugSymbols.add("**/libQnn*.so")
+            pickFirsts.add("**/libc++_shared.so")
         }
     }
 }
 
 kotlin {
     compilerOptions {
-        jvmTarget = JvmTarget.JVM_1_8
+        jvmTarget = JvmTarget.JVM_17
     }
 }
 
@@ -107,6 +117,9 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    implementation("com.google.ai.edge.litert:litert:2.2.0")
+    implementation("com.qualcomm.qti:qnn-runtime:2.34.0")
+    implementation("com.qualcomm.qti:qnn-litert-delegate:2.34.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")

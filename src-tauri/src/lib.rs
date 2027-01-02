@@ -1,5 +1,7 @@
 pub mod adjudicator;
+pub mod art_bridge;
 pub mod commands;
+pub mod compute_arbiter;
 pub mod error;
 pub mod hardware_profiler;
 pub mod local_sd;
@@ -84,6 +86,10 @@ pub fn run() {
             commands::cancel_local_image_model_download,
             commands::delete_local_image_model,
             commands::activate_local_image_model,
+            art_bridge::probe_art_backends,
+            art_bridge::generate_art,
+            art_bridge::cancel_art_job,
+            art_bridge::persist_npc_portrait,
             commands::subscribe_multiplayer_events,
             commands::get_multiplayer_status,
             commands::get_guest_campaign_snapshot,
@@ -1437,7 +1443,10 @@ mod tests {
         // Verify RAM fit flags across 6 GB vs 8 GB vs 12 GB tiers.
         let report_8gb =
             crate::commands::perform_get_local_image_models_status(&state, Some(8)).unwrap();
-        assert_eq!(report_8gb.models.len(), 3);
+        assert_eq!(report_8gb.models.len(), 6);
+        assert!(report_8gb.models.iter().any(|m| m.spec.id == "ormbg_litert" && m.spec.kind == crate::local_sd::LocalImageModelKind::BgRemover));
+        assert!(report_8gb.models.iter().any(|m| m.spec.id == "qnn_sd15_litert_int8" && m.spec.kind == crate::local_sd::LocalImageModelKind::QnnPack && m.spec.pack_files.len() == 5));
+        assert!(report_8gb.models.iter().any(|m| m.spec.id == "qnn_sd15_qualcomm_bin" && m.spec.kind == crate::local_sd::LocalImageModelKind::QnnPack && m.spec.pack_files.len() == 5));
         let q4 = report_8gb
             .models
             .iter()

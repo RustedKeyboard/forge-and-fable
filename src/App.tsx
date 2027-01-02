@@ -14,6 +14,7 @@ import {
   Users,
 } from 'lucide-react';
 import type {
+  ArtBackendStatus,
   AudioSettings,
   CampaignRecord,
   CampaignSnapshotResponse,
@@ -42,7 +43,7 @@ import {
   getClassInfo,
   proficiencyBonus,
 } from './lib/srd';
-import { api } from './lib/tauri';
+import { api, resolveArtFileUrl } from './lib/tauri';
 import {
   getRuntimeLabel,
   supportsNativeLocalModels,
@@ -139,6 +140,8 @@ export function App() {
   const diceRollSeqRef = useRef(1);
   const [lastImagePrompt, setLastImagePrompt] = useState<string | null>(null);
   const [aiArt, setAiArt] = useState<SceneArtResponse | null>(null);
+  const [onDeviceArtUrl, setOnDeviceArtUrl] = useState<string | null>(null);
+  const [artBackendStatus, setArtBackendStatus] = useState<ArtBackendStatus | null>(null);
   const [aiArtLoading, setAiArtLoading] = useState(false);
   const [aiArtError, setAiArtError] = useState<string | null>(null);
   const artReqCounterRef = useRef(0);
@@ -203,6 +206,7 @@ export function App() {
       setLastParseWarning(null);
       setLastImagePrompt(null);
       setAiArt(null);
+      setOnDeviceArtUrl(null);
       setAiArtError(null);
       setShowWizard(false);
     } catch (err) {
@@ -241,6 +245,28 @@ export function App() {
       setAiArtError(null);
       setAiArtLoading(true);
       try {
+        const imgCfg = settingsView?.settings.image_art;
+        if (imgCfg?.provider_kind === 'local_on_device') {
+          if (artBackendStatus?.active_backend !== 'qnn_htp') {
+            return;
+          }
+          const promptText = customPrompt?.trim()
+            ? `wide atmospheric fantasy rpg environment backdrop, no characters, ${customPrompt.trim()}`
+            : `wide atmospheric fantasy rpg environment backdrop, no characters, ${formatSnakeLabel(scene.biome)}, ${formatSnakeLabel(scene.time_of_day)}, ${formatSnakeLabel(scene.weather)}, ${formatSnakeLabel(scene.lighting)}, ${formatSnakeLabel(scene.mood)}`;
+          const res = await api.generateArt({
+            kind: 'scene_backdrop',
+            prompt: promptText,
+            negative_prompt: imgCfg.negative_prompt,
+            width: 512,
+            height: 384,
+            steps: 4,
+            remove_background: false,
+          });
+          if (reqId === artReqCounterRef.current) {
+            setOnDeviceArtUrl(resolveArtFileUrl(res.file_path));
+          }
+          return;
+        }
         const res = await api.generateSceneArt({
           scene,
           custom_prompt: customPrompt,
@@ -248,11 +274,12 @@ export function App() {
         });
         if (reqId === artReqCounterRef.current) {
           setAiArt(res);
+          setOnDeviceArtUrl(null);
         }
       } catch (err) {
         if (reqId === artReqCounterRef.current) {
           const msg = formatError(err);
-          if (!msg.includes('[cancelled]')) {
+          if (!msg.toLowerCase().includes('cancelled')) {
             setAiArtError(msg);
           }
         }
@@ -262,7 +289,7 @@ export function App() {
         }
       }
     },
-    [],
+    [artBackendStatus?.active_backend, settingsView?.settings.image_art],
   );
 
   // Instant SQLite cache check whenever scene or image prompt changes (Solo / Host only; Guests receive SceneArtSynced)
@@ -280,6 +307,7 @@ export function App() {
           !cached &&
           imgCfg?.enabled &&
           imgCfg.provider_kind !== 'disabled' &&
+          imgCfg.provider_kind !== 'local_on_device' &&
           imgCfg.auto_generate_on_turn
         ) {
           void requestSceneArt(currentScene, lastImagePrompt, false);
@@ -321,12 +349,14 @@ export function App() {
   const bootstrap = useCallback(async () => {
     setInitializing(true);
     try {
-      const [settings, list] = await Promise.all([
+      const [settings, list, artStatus] = await Promise.all([
         api.getAppSettings(),
         api.listCampaigns(),
+        api.probeArtBackends().catch(() => null),
       ]);
       setSettingsView(settings);
       setCampaigns(list);
+      if (artStatus) setArtBackendStatus(artStatus);
       await refreshChronicles();
       if (list.length > 0) {
         await loadCampaignById(list[0].id);
@@ -687,6 +717,21 @@ export function App() {
         setLastEngineNotes(res.adjudication.engine_events);
         setLastRejectedTools(res.adjudication.rejected_tool_calls);
         setLastImagePrompt(res.state_payload.image_prompt ?? null);
+        const imgCfg = settingsView?.settings.image_art;
+        if (
+          !isGuestSession &&
+          imgCfg?.enabled &&
+          imgCfg.provider_kind === 'local_on_device' &&
+          imgCfg.auto_generate_on_turn &&
+          artBackendStatus?.active_backend === 'qnn_htp' &&
+          res.campaign_state.current_scene
+        ) {
+          void requestSceneArt(
+            res.campaign_state.current_scene,
+            res.state_payload.image_prompt ?? null,
+            false,
+          );
+        }
         if (res.state_payload.audio_cue && res.state_payload.audio_cue !== 'none') {
           audioEngine.playCue(res.state_payload.audio_cue);
         }
@@ -713,6 +758,7 @@ export function App() {
   async function handleSubmitTurn(playerInput: string, toneCue: string | null) {
     if (!effectiveSnapshot) return;
     setGlobalError(null);
+    void api.cancelArtJob();
 
     const mp = multiplayerStatus;
     if (mp?.role === 'guest') {
@@ -823,6 +869,7 @@ export function App() {
   ) {
     if (!snapshot) return;
     setGlobalError(null);
+    void api.cancelArtJob();
     setHostOverrideNotice(null);
     setIsStreaming(true);
     isLocalStreamActiveRef.current = true;
@@ -864,6 +911,7 @@ export function App() {
   async function handleHostOverrideCombat(skipTurn: boolean, overrideIntent: string | null) {
     if (!snapshot) return;
     setGlobalError(null);
+    void api.cancelArtJob();
     const hasStream = !skipTurn && Boolean(overrideIntent?.trim());
     if (hasStream) {
       setIsStreaming(true);
@@ -913,6 +961,7 @@ export function App() {
   async function handleRegenerate(toneCue: string | null) {
     if (!snapshot || isGuestSession) return;
     setGlobalError(null);
+    void api.cancelArtJob();
     setIsStreaming(true);
     isLocalStreamActiveRef.current = true;
     setIsCancelling(false);
@@ -958,6 +1007,7 @@ export function App() {
   async function handleRewind() {
     if (!snapshot) return;
     setGlobalError(null);
+    void api.cancelArtJob();
     try {
       await api.rewindLastTurn(snapshot.state.campaign_id);
       const fresh = await api.loadCampaign(snapshot.state.campaign_id);
@@ -1155,7 +1205,7 @@ export function App() {
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-obsidian-950 text-parchment-100">
       {/* Top Navigation Bar */}
-      <header className="safe-top flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 bg-obsidian-900/95 px-2.5 pb-2 sm:px-3.5">
+      <header className="safe-top safe-x flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 bg-obsidian-900/95 pb-2">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-amber-500 to-amber-700 text-obsidian-950 shadow">
@@ -1358,7 +1408,7 @@ export function App() {
       )}
 
       {/* Main Content Area */}
-      <main className="relative flex-1 overflow-hidden">
+      <main className="safe-x-inset relative flex-1 overflow-hidden">
         {initializing ? (
           <div className="flex h-full items-center justify-center text-sm text-parchment-400">
             Loading Forge &amp; Fable...
@@ -1383,9 +1433,12 @@ export function App() {
                 activeDiceRoll={activeDiceRoll}
                 aiArtEnabled={
                   Boolean(settingsView?.settings.image_art.enabled) &&
-                  settingsView?.settings.image_art.provider_kind !== 'disabled'
+                  settingsView?.settings.image_art.provider_kind !== 'disabled' &&
+                  (settingsView?.settings.image_art.provider_kind !== 'local_on_device' ||
+                    artBackendStatus?.active_backend === 'qnn_htp')
                 }
                 aiArt={aiArt}
+                onDeviceArtUrl={onDeviceArtUrl}
                 aiArtLoading={aiArtLoading}
                 aiArtError={aiArtError}
                 onGenerateAiArt={(forceRegen) => {
@@ -1398,6 +1451,7 @@ export function App() {
                   }
                 }}
                 onCancelAiArt={() => {
+                  void api.cancelArtJob();
                   void api.cancelGeneration('scene_art');
                 }}
                 isStreaming={isStreaming}
@@ -1444,8 +1498,14 @@ export function App() {
 
             {/* Mobile Slide-Over Drawer */}
             {drawerOpenMobile && (
-              <div className="fixed inset-0 z-40 flex justify-end bg-black/65 lg:hidden">
-                <div className="h-full w-full max-w-sm">
+              <div
+                className="fixed inset-0 z-40 flex justify-end bg-black/65 lg:hidden"
+                onClick={() => setDrawerOpenMobile(false)}
+              >
+                <div
+                  className="h-full w-full max-w-sm"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <CharacterDrawer
                     campaign={effectiveSnapshot.state}
                     codex={effectiveSnapshot.codex}
@@ -1480,7 +1540,7 @@ export function App() {
       {!showWizard && activeCampaign && (
         <nav
           aria-label="Mobile Navigation"
-          className="safe-bottom flex items-center justify-around border-t border-obsidian-800 bg-obsidian-900/95 px-1 pt-1.5 sm:hidden"
+          className="safe-bottom safe-x flex items-center justify-around border-t border-obsidian-800 bg-obsidian-900/95 pt-1.5 sm:hidden"
         >
           {(
             [
@@ -1585,7 +1645,13 @@ export function App() {
           activeCampaign={activeCampaign}
           initialTab={settingsInitialTab}
           onClose={() => setShowSettings(false)}
-          onSettingsUpdated={(v) => setSettingsView(v)}
+          onSettingsUpdated={(v) => {
+            setSettingsView(v);
+            void api
+              .probeArtBackends()
+              .then(setArtBackendStatus)
+              .catch(() => {});
+          }}
           onCampaignImported={async (id) => {
             await refreshCampaignList();
             await loadCampaignById(id);

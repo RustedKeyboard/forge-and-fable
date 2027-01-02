@@ -40,6 +40,7 @@ import {
 import { audioEngine } from '../../lib/audioEngine';
 import { MobileModelsPanel } from './MobileModelsPanel';
 import { LocalImageModelsPanel } from './LocalImageModelsPanel';
+import { OnDeviceArtRuntimeCard } from './OnDeviceArtRuntimeCard';
 import { NatDiagnosticsBadge } from '../multiplayer/NatDiagnosticsBadge';
 
 export type SettingsTab = 'providers' | 'audio_art' | 'mobile_models' | 'multiplayer' | 'backup';
@@ -468,9 +469,9 @@ export function SettingsModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-0 sm:p-4 backdrop-blur-sm">
-      <div className="flex h-[100dvh] w-full flex-col overflow-hidden border-obsidian-700 bg-obsidian-900 shadow-2xl sm:h-auto sm:max-h-[90vh] sm:max-w-3xl sm:rounded-2xl sm:border">
-        <div className="safe-top flex items-center justify-between border-b border-obsidian-700 px-4 py-3 sm:px-5 sm:py-3.5">
+    <div className="sm-safe-modal-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-0 backdrop-blur-sm">
+      <div className="flex h-[100dvh] w-full flex-col overflow-hidden border-obsidian-700 bg-obsidian-900 shadow-2xl sm:h-auto sm:max-h-[min(90dvh,100%)] sm:max-w-3xl sm:rounded-2xl sm:border">
+        <div className="safe-top-lg safe-x sm-modal-header-pad flex items-center justify-between border-b border-obsidian-700 py-3">
           <div className="flex items-center gap-2 min-w-0">
             <Settings className="h-5 w-5 shrink-0 text-amber-400" />
             <h2 className="truncate font-serif text-base font-bold text-parchment-50 sm:text-lg">
@@ -488,7 +489,7 @@ export function SettingsModal({
         </div>
 
         {/* Mobile-Friendly Settings Tabs */}
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-obsidian-800 bg-obsidian-950/70 px-3 py-2 text-xs">
+        <div className="safe-x sm-modal-tabs-pad flex items-center gap-1 overflow-x-auto border-b border-obsidian-800 bg-obsidian-950/70 py-2 text-xs">
           {visibleTabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -506,7 +507,7 @@ export function SettingsModal({
           ))}
         </div>
 
-        <div className="safe-bottom flex-1 overflow-y-auto p-4 sm:p-5 space-y-6 text-xs">
+        <div className="safe-bottom-lg safe-x sm-modal-body-pad flex-1 overflow-y-auto p-4 space-y-6 text-xs">
           {status && (
             <div className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-200">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
@@ -921,6 +922,18 @@ export function SettingsModal({
                     <div className="space-y-2.5 pt-1">
                       {draft.image_art.provider_kind === 'local_on_device' ? (
                         <div className="space-y-2.5">
+                          <OnDeviceArtRuntimeCard
+                            autoSceneEnabled={draft.image_art.auto_generate_on_turn}
+                            onToggleAutoScene={(enabled) =>
+                              setDraft({
+                                ...draft,
+                                image_art: {
+                                  ...draft.image_art,
+                                  auto_generate_on_turn: enabled,
+                                },
+                              })
+                            }
+                          />
                           <LocalImageModelsPanel
                             onSettingsUpdated={(updated) => {
                               setView(updated);

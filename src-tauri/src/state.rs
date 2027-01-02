@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rpg_core::CampaignStore;
 use rpg_llm::{CancellationToken, UsageStats};
 
+use crate::compute_arbiter::ComputeArbiter;
 use crate::error::AppError;
 use crate::mobile_bridge::MobileBridgeHandle;
 use crate::multiplayer::{load_or_create_peer_identity, MultiplayerDeps, MultiplayerManager};
@@ -19,6 +20,7 @@ pub struct AppState {
     pub art_cache: Arc<Mutex<SceneArtCache>>,
     pub secrets: Arc<dyn SecretStore>,
     pub mobile_bridge: MobileBridgeHandle,
+    pub compute_arbiter: ComputeArbiter,
     pub settings: Arc<RwLock<AppSettings>>,
     pub active_streams: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub session_usage: Arc<Mutex<HashMap<String, UsageStats>>>,
@@ -53,6 +55,7 @@ impl AppState {
             art_cache,
             secrets,
             mobile_bridge,
+            compute_arbiter: ComputeArbiter::new(),
             settings,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             session_usage: Arc::new(Mutex::new(HashMap::new())),
@@ -84,6 +87,7 @@ impl AppState {
             art_cache,
             secrets,
             mobile_bridge,
+            compute_arbiter: ComputeArbiter::new(),
             settings,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
             session_usage: Arc::new(Mutex::new(HashMap::new())),

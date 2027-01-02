@@ -1,5 +1,8 @@
 import type {
   AppSettings,
+  ArtBackendStatus,
+  ArtRequest,
+  ArtResult,
   CampaignRecord,
   CampaignSnapshotResponse,
   CampaignState,
@@ -596,6 +599,11 @@ export class WebPwaBackend {
         parseStatus = repaired.parseStatus;
         repairAttempted = repaired.repairAttempted;
         totalTurnUsage = mergeUsage(totalTurnUsage, repaired.usage);
+      }
+
+      // Prefer explicit <scene_prompt> tag when emitted by the DM LLM.
+      if (finished.extracted_scene_prompt) {
+        statePayload = { ...statePayload, image_prompt: finished.extracted_scene_prompt };
       }
 
       // Allocate deterministic event IDs for adjudication
@@ -1424,6 +1432,32 @@ export class WebPwaBackend {
 
   async activateLocalImageModel(_modelId: string): Promise<PublicSettingsView> {
     return nativeOnlyError('On-device Stable Diffusion');
+  }
+
+  async probeArtBackends(): Promise<ArtBackendStatus> {
+    return {
+      qnn_htp_ready: false,
+      detected_soc: 'Browser / PWA',
+      is_flagship_soc: false,
+      installed_qnn_packs: [],
+      sd_cpp_ready: false,
+      bg_remover_ready: false,
+      active_backend: null,
+      auto_scene_allowed: false,
+      notes: 'On-device QNN HTP & stable-diffusion.cpp runtimes require the native Android or Desktop app.',
+    };
+  }
+
+  async generateArt(_req: ArtRequest): Promise<ArtResult> {
+    return nativeOnlyError('On-device art generation');
+  }
+
+  async cancelArtJob(): Promise<void> {
+    // no-op on PWA
+  }
+
+  async persistNpcPortrait(_sourcePath: string, _npcId: string): Promise<string> {
+    return nativeOnlyError('On-device portrait persistence');
   }
 
   private offlineMultiplayerSnapshot(): MultiplayerStatusSnapshot {

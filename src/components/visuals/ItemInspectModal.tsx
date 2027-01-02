@@ -37,11 +37,11 @@ export function ItemInspectModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="safe-modal-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md overflow-hidden rounded-2xl border border-obsidian-700 bg-obsidian-900 shadow-2xl"
+        className="flex max-h-full w-full max-w-md flex-col overflow-hidden rounded-2xl border border-obsidian-700 bg-obsidian-900 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-obsidian-800 px-4 py-3">
@@ -54,14 +54,14 @@ export function ItemInspectModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-parchment-400 hover:bg-obsidian-800 hover:text-parchment-100"
+            className="touch-target flex items-center justify-center rounded-lg p-1.5 text-parchment-400 hover:bg-obsidian-800 hover:text-parchment-100"
             aria-label="Close item inspection"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {/* Large Modular Visual Showcase */}
           <div className="flex flex-col items-center gap-3">
             <ItemRenderer item={item} size="lg" equipped={equipped} />

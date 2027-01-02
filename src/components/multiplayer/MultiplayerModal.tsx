@@ -444,10 +444,10 @@ export function MultiplayerModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-0 sm:p-4 backdrop-blur-sm">
-      <div className="flex h-[100dvh] w-full flex-col overflow-hidden border-obsidian-700 bg-obsidian-900 shadow-2xl sm:h-auto sm:max-h-[92vh] sm:max-w-3xl sm:rounded-2xl sm:border">
+    <div className="sm-safe-modal-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-0 backdrop-blur-sm">
+      <div className="flex h-[100dvh] w-full flex-col overflow-hidden border-obsidian-700 bg-obsidian-900 shadow-2xl sm:h-auto sm:max-h-[min(92dvh,100%)] sm:max-w-3xl sm:rounded-2xl sm:border">
         {/* Modal Header */}
-        <div className="safe-top flex items-center justify-between gap-2 border-b border-obsidian-700 px-4 py-3 sm:px-5 sm:py-3.5">
+        <div className="safe-top-lg safe-x sm-modal-header-pad flex items-center justify-between gap-2 border-b border-obsidian-700 py-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-amber-300">
               <Users className="h-4 w-4" />
@@ -524,7 +524,7 @@ export function MultiplayerModal({
 
         {/* Lobby Tabs when Offline */}
         {status.role === 'offline' && (
-          <div className="flex items-center gap-1 border-b border-obsidian-800 bg-obsidian-950/70 px-4 py-2 text-xs">
+          <div className="safe-x sm-modal-tabs-pad flex items-center gap-1 border-b border-obsidian-800 bg-obsidian-950/70 py-2 text-xs">
             <button
               type="button"
               onClick={() => setTab('host')}
@@ -553,7 +553,7 @@ export function MultiplayerModal({
         )}
 
         {/* Body */}
-        <div className="safe-bottom flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 text-xs">
+        <div className="safe-bottom-lg safe-x sm-modal-body-pad flex-1 overflow-y-auto p-4 space-y-4 text-xs">
           {/* NAT Diagnostics Badge */}
           <NatDiagnosticsBadge
             report={status.nat_report}

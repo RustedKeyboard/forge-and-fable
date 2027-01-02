@@ -56,7 +56,7 @@ export function PartyChatDrawer({
     <div className="fixed inset-0 z-40 flex justify-end bg-black/55 backdrop-blur-[1px]">
       <div className="flex h-[100dvh] w-full max-w-sm flex-col border-l border-obsidian-700 bg-obsidian-900 shadow-2xl">
         {/* Header */}
-        <div className="safe-top flex items-center justify-between border-b border-obsidian-700 px-4 py-3">
+        <div className="safe-top-lg safe-right flex items-center justify-between border-b border-obsidian-700 px-4 py-3">
           <div className="flex items-center gap-2 min-w-0">
             <MessageSquare className="h-4 w-4 text-amber-400 shrink-0" />
             <div className="min-w-0">
@@ -150,7 +150,7 @@ export function PartyChatDrawer({
         {/* Composer */}
         <form
           onSubmit={handleSubmit}
-          className="safe-bottom border-t border-obsidian-800 bg-obsidian-950/90 p-3 space-y-2"
+          className="safe-bottom safe-right border-t border-obsidian-800 bg-obsidian-950/90 p-3 space-y-2"
         >
           <div className="flex items-center justify-between text-[11px]">
             <div className="inline-flex items-center gap-1 rounded-lg border border-obsidian-700 bg-obsidian-900 p-0.5">

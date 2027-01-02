@@ -347,8 +347,7 @@ function executeSingleToolCall(
     }
 
     case 'apply_healing': {
-      const targetId = asString(args.target_id ?? args.target);
-      if (!targetId) throw new Error("missing 'target_id' argument");
+      const targetId = resolveTargetIdWithSoloDefault(state, args);
       validateTargetExists(state, targetId);
 
       const events: GameEventPayload[] = [];
@@ -377,8 +376,7 @@ function executeSingleToolCall(
 
     case 'add_condition':
     case 'remove_condition': {
-      const targetId = asString(args.target_id ?? args.target);
-      if (!targetId) throw new Error("missing 'target_id' argument");
+      const targetId = resolveTargetIdWithSoloDefault(state, args);
       validateTargetExists(state, targetId);
       const condRaw = asString(args.condition)?.toLowerCase() as Condition | undefined;
       if (!condRaw || !VALID_CONDITIONS.has(condRaw)) {
@@ -476,7 +474,7 @@ function executeSingleToolCall(
 
     case 'award_xp': {
       const actor = resolveCharacter(state, args);
-      const rawAmount = asNumber(args.amount);
+      const rawAmount = asNumber(args.amount ?? args.xp ?? args.delta);
       if (rawAmount === null) throw new Error("missing 'amount' argument");
       const clamped = clampInt(rawAmount, 0, MAX_TURN_XP_AWARD);
       if (clamped <= 0) throw new Error('XP award must be greater than 0');
@@ -488,7 +486,7 @@ function executeSingleToolCall(
 
     case 'change_gold': {
       const actor = resolveCharacter(state, args);
-      const rawDelta = asNumber(args.delta);
+      const rawDelta = asNumber(args.delta ?? args.amount ?? args.gold);
       if (rawDelta === null) throw new Error("missing 'delta' argument");
       const clamped = clampInt(rawDelta, -MAX_TURN_GOLD_DELTA, MAX_TURN_GOLD_DELTA);
       if (clamped === 0) throw new Error('gold delta cannot be zero');
@@ -521,6 +519,16 @@ function executeSingleToolCall(
     default:
       throw new Error(`unsupported or disallowed tool call '${tool}'`);
   }
+}
+
+function resolveTargetIdWithSoloDefault(
+  state: CampaignState,
+  args: Record<string, unknown>,
+): string {
+  const id = asString(args.target_id ?? args.target ?? args.character_id)?.trim();
+  if (id) return id;
+  if (state.party.length === 1) return state.party[0].id;
+  throw new Error("missing 'target_id' argument");
 }
 
 function resolveCharacter(state: CampaignState, args: Record<string, unknown>): CharacterSheet {

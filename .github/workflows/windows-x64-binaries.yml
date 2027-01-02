@@ -1,0 +1,185 @@
+name: Windows x64 Release Binaries
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/rpg-llm/**'
+      - 'crates/rpg-core/**'
+      - 'crates/rpg-net/**'
+      - 'src-tauri/**'
+      - 'src/**'
+      - 'native/sd-bridge/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows-x64-binaries.yml'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish Windows installers to GitHub Releases'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-x64-binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Installers & forge_sd.dll
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish_release) || 'true' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-release
+
+      - name: Ensure LLVM libclang is available
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            Write-Host "libclang.dll not found at $llvmBin; installing LLVM via choco..."
+            choco install llvm -y --no-progress
+          }
+          if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+            throw "libclang.dll still missing after LLVM install"
+          }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Resolved LIBCLANG_PATH=$llvmBin"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows x64 forge_sd.dll (stable-diffusion.cpp)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $upstreamDir = "native/sd-bridge/third_party/stable-diffusion.cpp"
+          $sdCommit = "400a53052b71177602590abfb33f8a39829d7d0a"
+          if (-not (Test-Path "$upstreamDir/CMakeLists.txt")) {
+            New-Item -ItemType Directory -Force -Path $upstreamDir | Out-Null
+            git -C $upstreamDir init
+            git -C $upstreamDir remote add origin https://github.com/leejet/stable-diffusion.cpp.git
+            git -C $upstreamDir fetch --depth 1 origin $sdCommit
+            if ($LASTEXITCODE -ne 0) { throw "git fetch failed for stable-diffusion.cpp" }
+            git -C $upstreamDir checkout FETCH_HEAD
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed for stable-diffusion.cpp" }
+            git -C $upstreamDir submodule update --init --depth 1 ggml
+            if ($LASTEXITCODE -ne 0) { throw "git submodule init failed for ggml" }
+          }
+
+          $buildDir = "native/sd-bridge/build-windows-x64"
+          cmake -S native/sd-bridge -B $buildDir -DGGML_NATIVE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for forge_sd.dll" }
+          cmake --build $buildDir --config Release --target forge_sd --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed for forge_sd.dll" }
+
+          $builtDll = Get-ChildItem $buildDir -Recurse -Filter "forge_sd.dll" | Select-Object -First 1
+          if (-not $builtDll) { throw "forge_sd.dll was not produced in $buildDir" }
+
+          New-Item -ItemType Directory -Force -Path "native/sd-bridge/dist-win" | Out-Null
+          Copy-Item -Force $builtDll.FullName "native/sd-bridge/dist-win/forge_sd.dll"
+          Write-Host "Staged forge_sd.dll ($((Get-Item 'native/sd-bridge/dist-win/forge_sd.dll').Length) bytes)"
+
+      - name: Build Tauri Windows x64 installers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ciConfigPath = "native/sd-bridge/dist-win/tauri.windows.ci.json"
+          $ciConfig = '{"bundle":{"resources":{"../native/sd-bridge/dist-win/forge_sd.dll":"forge_sd.dll"}}}'
+          Set-Content -Path $ciConfigPath -Value $ciConfig -Encoding utf8
+          npx tauri build --config $ciConfigPath
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
+
+      - name: Collect installers and generate SHA256SUMS.txt
+        id: collect_win
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $appVersion = $conf.version
+
+          $outDir = "dist-win-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsis = @(Get-ChildItem "target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue)
+          $msi = @(Get-ChildItem "target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue)
+          foreach ($f in ($nsis + $msi)) {
+            Copy-Item -Force $f.FullName (Join-Path $outDir $f.Name)
+          }
+          Copy-Item -Force "native/sd-bridge/dist-win/forge_sd.dll" (Join-Path $outDir "forge_sd.dll")
+
+          $items = Get-ChildItem $outDir -File | Sort-Object Name
+          if ($items.Count -eq 0) { throw "No Windows release artifacts collected!" }
+
+          $sumLines = foreach ($item in $items) {
+            $hash = (Get-FileHash -Path $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($item.Name)"
+          }
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value $sumLines -Encoding utf8
+          Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
+
+          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows binaries as GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-and-fable-windows-x64-v${{ steps.collect_win.outputs.app_version }}
+          path: dist-win-release/*
+          retention-days: 30
+
+      - name: Publish Windows release to GitHub Releases
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $appVersion = "${{ steps.collect_win.outputs.app_version }}"
+          $tag = "v$appVersion"
+          $title = "Forge & Fable v$appVersion"
+          $sha = "${{ github.sha }}"
+          $notes = @'
+          Automated Windows x64 release build for **Forge & Fable v__VERSION__**.
+
+          - **Commit:** `__SHA__`
+          - **Highlights:** Two-tier on-device art pipeline (`QNN / Hexagon HTP` + `LiteRT 2.2.0` `ormbg.tflite` cutout + `stable-diffusion.cpp` fallback), `ComputeArbiter` single-model residency & preemption, `<scene_prompt>` streaming extraction, NPC Portrait Creator modal with circular/hex token framing, and bundled `forge_sd.dll`.
+          - **Installers:** NSIS `-setup.exe`, MSI `.msi`, standalone `forge_sd.dll`, and `SHA256SUMS.txt`.
+          '@.Replace('__VERSION__', $appVersion).Replace('__SHA__', $sha)
+
+          $files = @(Get-ChildItem "dist-win-release" -File | Select-Object -ExpandProperty FullName)
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title $title --notes $notes
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title $title --notes $notes --target $sha
+          }

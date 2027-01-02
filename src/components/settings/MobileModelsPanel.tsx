@@ -25,6 +25,7 @@ import type {
 import { formatError } from '../../lib/srd';
 import { api } from '../../lib/tauri';
 import { LocalImageModelsPanel } from './LocalImageModelsPanel';
+import { OnDeviceArtRuntimeCard } from './OnDeviceArtRuntimeCard';
 
 interface MobileModelsPanelProps {
   secretStoreBackend: string;
@@ -74,6 +75,31 @@ export function MobileModelsPanel({
   const [showAllTiers, setShowAllTiers] = useState(false);
   const [transfers, setTransfers] = useState<Record<string, ActiveTransfer>>({});
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  const [autoSceneOnTurn, setAutoSceneOnTurn] = useState(false);
+
+  useEffect(() => {
+    void api
+      .getAppSettings()
+      .then((view) => setAutoSceneOnTurn(view.settings.image_art.auto_generate_on_turn))
+      .catch(() => {});
+  }, []);
+
+  async function handleToggleAutoScene(enabled: boolean) {
+    setAutoSceneOnTurn(enabled);
+    try {
+      const current = await api.getAppSettings();
+      const updated = await api.updateAppSettings({
+        ...current.settings,
+        image_art: {
+          ...current.settings.image_art,
+          auto_generate_on_turn: enabled,
+        },
+      });
+      onSettingsUpdated(updated);
+    } catch (err) {
+      onErrorMessage(formatError(err));
+    }
+  }
 
   const loadProfile = useCallback(
     async (overrideSelection: string) => {
@@ -612,7 +638,13 @@ export function MobileModelsPanel({
         </div>
       )}
 
-      {/* On-Device Scene Art Models (stable-diffusion.cpp) */}
+      {/* On-Device Art Runtime Readiness & Auto-Backdrop Toggle */}
+      <OnDeviceArtRuntimeCard
+        autoSceneEnabled={autoSceneOnTurn}
+        onToggleAutoScene={(enabled) => void handleToggleAutoScene(enabled)}
+      />
+
+      {/* On-Device Scene Art Models (stable-diffusion.cpp & QNN Packs) */}
       <LocalImageModelsPanel
         onSettingsUpdated={onSettingsUpdated}
         onStatusMessage={onStatusMessage}

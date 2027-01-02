@@ -5,6 +5,7 @@ param(
     [switch]$DebugBuild,
     [switch]$ApkOnly,
     [switch]$BuildSdBridge,
+    [switch]$SkipSdBridge,
     [switch]$CheckOnly,
     [string]$AndroidAbi = "arm64-v8a",
     [int]$AndroidPlatform = 28
@@ -243,13 +244,14 @@ function Sync-HexagonSkels {
     return $copied
 }
 
-# Optional: rebuild symbol-isolated Stable Diffusion bridge with matching accelerator flags.
-if ($BuildSdBridge) {
+# Build symbol-isolated Stable Diffusion bridge whenever explicitly requested or missing from jniLibs.
+$ExistingSdSo = Join-Path $JniLibsDir "libforge_sd.so"
+if (-not $SkipSdBridge -and ($BuildSdBridge -or -not (Test-Path $ExistingSdSo))) {
     $sdArgs = @("-Target", "android", "-AndroidAbi", $AndroidAbi, "-AndroidPlatform", $AndroidPlatform)
     if ($Hexagon) { $sdArgs += "-Hexagon" }
     if ($Vulkan) { $sdArgs += "-Vulkan" }
     if ($OpenCL) { $sdArgs += "-OpenCL" }
-    Write-Host "Rebuilding libforge_sd.so with accelerator flags..." -ForegroundColor Cyan
+    Write-Host "Building Android libforge_sd.so for $AndroidAbi..." -ForegroundColor Cyan
     & (Join-Path $PSScriptRoot "build-sd-bridge.ps1") @sdArgs
     if ($LASTEXITCODE -ne 0) { throw "build-sd-bridge.ps1 failed" }
 }

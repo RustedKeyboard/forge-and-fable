@@ -1,13 +1,128 @@
 {
-  "schema_version": 1,
-  "updated_at": "2026-12-29",
-  "notes": "Curated on-device Stable Diffusion checkpoints (GGUF) and optional TAESD fast decoder for isolated stable-diffusion.cpp inference on Android and Desktop.",
+  "schema_version": 2,
+  "updated_at": "2027-01-02",
+  "notes": "Curated on-device two-tier art catalog: LiteRT ormbg.tflite background removal, Qualcomm QNN / Hexagon HTP diffusion packs (SM8750/SM8850), and SD-Turbo GGUF + TAESD fallback for isolated stable-diffusion.cpp.",
   "models": [
     {
-      "id": "sd_turbo_q4_0",
+      "id": "ormbg_litert",
       "rank": 1,
+      "kind": "bg_remover",
+      "name": "ORMBG Background Remover (LiteRT GPU)",
+      "repo": "litert-community/ormbg-LiteRT",
+      "filename": "ormbg.tflite",
+      "download_url": "https://huggingface.co/litert-community/ormbg-LiteRT/resolve/main/ormbg.tflite",
+      "format": "tflite",
+      "quantization": "FP16",
+      "runtime": "litert_gpu",
+      "approx_size_mb": 176,
+      "min_free_disk_mb": 250,
+      "min_ram_gb": 6,
+      "recommended_width": 1024,
+      "recommended_height": 1024,
+      "recommended_steps": 1,
+      "recommended_cfg_scale": 1.0,
+      "recommended_sampler": "litert_compiled_gpu",
+      "sha256": null,
+      "verify_from_hf_api": true,
+      "strengths": "Apache-2.0 1024x1024 CNN foreground matte model for transparent RGBA NPC portrait cutouts via LiteRT CompiledModel on GPU."
+    },
+    {
+      "id": "qnn_sd15_litert_int8",
+      "rank": 2,
+      "kind": "qnn_pack",
+      "name": "SD 1.5 QNN HTP Pack (LiteRT INT8 — SM8750/SM8850)",
+      "repo": "SearchingMan/stable-diffusion-v1-5-litert",
+      "filename": "manifest.json",
+      "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/conversion_manifest.json",
+      "format": "litert_qnn",
+      "quantization": "INT8",
+      "runtime": "qnn_htp",
+      "approx_size_mb": 1620,
+      "min_free_disk_mb": 2200,
+      "min_ram_gb": 10,
+      "recommended_width": 512,
+      "recommended_height": 384,
+      "recommended_steps": 4,
+      "recommended_cfg_scale": 1.5,
+      "recommended_sampler": "lcm",
+      "sha256": null,
+      "verify_from_hf_api": true,
+      "target_subdir": "qnn/qnn_sd15_litert_int8",
+      "pack_files": [
+        {
+          "filename": "text_encoder.tflite",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/int8/text_encoder.tflite"
+        },
+        {
+          "filename": "unet.tflite",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/int8/unet.tflite"
+        },
+        {
+          "filename": "vae_decoder.tflite",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/int8/vae_decoder.tflite"
+        },
+        {
+          "filename": "vocab.json",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/tokenizer/vocab.json"
+        },
+        {
+          "filename": "merges.txt",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/tokenizer/merges.txt"
+        }
+      ],
+      "strengths": "Recommended flagship Snapdragon pack: compiles and caches native QNN 2.34 HTP context binaries on-device for fast SM8750/SM8850 backdrops and portraits."
+    },
+    {
+      "id": "qnn_sd15_qualcomm_bin",
+      "rank": 3,
+      "kind": "qnn_pack",
+      "name": "SD 1.5 Qualcomm AI Hub Context Binaries (.bin)",
+      "repo": "qualcomm/Stable-Diffusion-v1.5",
+      "filename": "manifest.json",
+      "download_url": "https://huggingface.co/qualcomm/Stable-Diffusion-v1.5/resolve/main/UNet_Quantized.bin",
+      "format": "qnn_bin",
+      "quantization": "A16W8",
+      "runtime": "qnn_htp",
+      "approx_size_mb": 1120,
+      "min_free_disk_mb": 1600,
+      "min_ram_gb": 10,
+      "recommended_width": 512,
+      "recommended_height": 512,
+      "recommended_steps": 4,
+      "recommended_cfg_scale": 1.5,
+      "recommended_sampler": "euler_a",
+      "sha256": null,
+      "verify_from_hf_api": true,
+      "target_subdir": "qnn/qnn_sd15_qualcomm_bin",
+      "pack_files": [
+        {
+          "filename": "TextEncoder_Quantized.bin",
+          "download_url": "https://huggingface.co/qualcomm/Stable-Diffusion-v1.5/resolve/main/TextEncoder_Quantized.bin"
+        },
+        {
+          "filename": "UNet_Quantized.bin",
+          "download_url": "https://huggingface.co/qualcomm/Stable-Diffusion-v1.5/resolve/main/UNet_Quantized.bin"
+        },
+        {
+          "filename": "VAEDecoder_Quantized.bin",
+          "download_url": "https://huggingface.co/qualcomm/Stable-Diffusion-v1.5/resolve/main/VAEDecoder_Quantized.bin"
+        },
+        {
+          "filename": "vocab.json",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/tokenizer/vocab.json"
+        },
+        {
+          "filename": "merges.txt",
+          "download_url": "https://huggingface.co/SearchingMan/stable-diffusion-v1-5-litert/resolve/main/tokenizer/merges.txt"
+        }
+      ],
+      "strengths": "Official Qualcomm AI Hub quantized QNN context binaries (TextEncoder/UNet/VAEDecoder) for Snapdragon Hexagon HTP."
+    },
+    {
+      "id": "sd_turbo_q4_0",
+      "rank": 4,
       "kind": "checkpoint",
-      "name": "SD-Turbo (Q4_0 GGUF)",
+      "name": "SD-Turbo (Q4_0 GGUF — Fallback)",
       "repo": "samoudi/sd-turbo-gguf",
       "filename": "sd_turbo_q4_0.gguf",
       "download_url": "https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf",
@@ -24,13 +139,13 @@
       "recommended_sampler": "euler_a",
       "sha256": null,
       "verify_from_hf_api": true,
-      "strengths": "Fast 1-4 step distilled diffusion checkpoint quantized for mobile RAM (8GB+ recommended); great with TAESD."
+      "strengths": "Fast 1-4 step distilled diffusion checkpoint quantized for mobile RAM (8GB+ recommended); used for manual NPC portraits on fallback tier."
     },
     {
       "id": "sd_turbo_q8_0",
-      "rank": 2,
+      "rank": 5,
       "kind": "checkpoint",
-      "name": "SD-Turbo (Q8_0 GGUF)",
+      "name": "SD-Turbo (Q8_0 GGUF — Fallback)",
       "repo": "samoudi/sd-turbo-gguf",
       "filename": "sd_turbo_q8_0.gguf",
       "download_url": "https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q8_0.gguf",
@@ -51,7 +166,7 @@
     },
     {
       "id": "taesd_decoder",
-      "rank": 3,
+      "rank": 6,
       "kind": "taesd",
       "name": "TAESD Fast Tiny VAE Decoder",
       "repo": "madebyollin/taesd",

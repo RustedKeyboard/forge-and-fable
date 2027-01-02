@@ -90,8 +90,8 @@ export function LevelUpModal({ character, onConfirm, onClose }: LevelUpModalProp
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-amber-500/40 bg-obsidian-900 shadow-2xl overflow-hidden">
+    <div className="safe-modal-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm">
+      <div className="flex max-h-full w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-amber-500/40 bg-obsidian-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-obsidian-700 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <ArrowUpCircle className="h-5 w-5 text-amber-400" />
@@ -107,7 +107,8 @@ export function LevelUpModal({ character, onConfirm, onClose }: LevelUpModalProp
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-parchment-400 hover:bg-obsidian-800 hover:text-parchment-100"
+            aria-label="Close level up modal"
+            className="touch-target flex items-center justify-center rounded-lg p-1.5 text-parchment-400 hover:bg-obsidian-800 hover:text-parchment-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -147,7 +148,7 @@ export function LevelUpModal({ character, onConfirm, onClose }: LevelUpModalProp
             </button>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="p-5 space-y-4">
+          <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-5 space-y-4">
             {/* XP Check / Milestone Override */}
             {reqXp !== null && (
               <div className="rounded-lg border border-obsidian-700 bg-obsidian-950/70 p-3 text-xs">

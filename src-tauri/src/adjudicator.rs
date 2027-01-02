@@ -291,12 +291,8 @@ fn execute_single_tool_call(
         }
 
         "apply_healing" => {
-            let target_id = args
-                .get("target_id")
-                .or_else(|| args.get("target"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing 'target_id' argument".to_string())?;
-            validate_target_exists(state, target_id)?;
+            let target_id = resolve_target_id_with_solo_default(state, args)?;
+            validate_target_exists(state, &target_id)?;
 
             let mut events = Vec::new();
             let amount: u16 = if let Some(dice_str) = args.get("dice").and_then(|v| v.as_str()) {
@@ -308,7 +304,7 @@ fn execute_single_tool_call(
                 let roll = roller.roll_expr(expr);
                 let amt = roll.total.clamp(1, MAX_FALLBACK_HEALING as i32) as u16;
                 events.push(GameEventPayload::DiceRolled {
-                    actor_id: target_id.to_string(),
+                    actor_id: target_id.clone(),
                     label: format!("Healing ({dice_str})"),
                     outcome: roll,
                 });
@@ -320,7 +316,7 @@ fn execute_single_tool_call(
             };
 
             events.push(GameEventPayload::HealingApplied {
-                target_id: target_id.to_string(),
+                target_id: target_id.clone(),
                 amount,
             });
             Ok((
@@ -330,12 +326,8 @@ fn execute_single_tool_call(
         }
 
         "add_condition" | "remove_condition" => {
-            let target_id = args
-                .get("target_id")
-                .or_else(|| args.get("target"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing 'target_id' argument".to_string())?;
-            validate_target_exists(state, target_id)?;
+            let target_id = resolve_target_id_with_solo_default(state, args)?;
+            validate_target_exists(state, &target_id)?;
 
             let cond_val = args
                 .get("condition")
@@ -346,7 +338,7 @@ fn execute_single_tool_call(
 
             Ok((
                 vec![GameEventPayload::ConditionChanged {
-                    target_id: target_id.to_string(),
+                    target_id: target_id.clone(),
                     condition,
                     added,
                 }],
@@ -470,6 +462,8 @@ fn execute_single_tool_call(
             let actor = resolve_character(state, args)?;
             let raw_amount = args
                 .get("amount")
+                .or_else(|| args.get("xp"))
+                .or_else(|| args.get("delta"))
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| "missing 'amount' argument".to_string())?;
             let clamped = (raw_amount.min(MAX_TURN_XP_AWARD as u64)) as u32;
@@ -489,6 +483,8 @@ fn execute_single_tool_call(
             let actor = resolve_character(state, args)?;
             let raw_delta = args
                 .get("delta")
+                .or_else(|| args.get("amount"))
+                .or_else(|| args.get("gold"))
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| "missing 'delta' argument".to_string())?;
             let clamped = raw_delta.clamp(-MAX_TURN_GOLD_DELTA as i64, MAX_TURN_GOLD_DELTA as i64) as i32;
@@ -570,6 +566,26 @@ fn resolve_character<'a>(
         .party
         .first()
         .ok_or_else(|| "party has no active characters".to_string())
+}
+
+fn resolve_target_id_with_solo_default(
+    state: &CampaignState,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    if let Some(id) = args
+        .get("target_id")
+        .or_else(|| args.get("target"))
+        .or_else(|| args.get("character_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(id.to_string());
+    }
+    if state.party.len() == 1 {
+        return Ok(state.party[0].id.clone());
+    }
+    Err("missing 'target_id' argument".to_string())
 }
 
 fn validate_target_exists(state: &CampaignState, target_id: &str) -> Result<(), String> {

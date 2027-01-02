@@ -16,6 +16,8 @@
 //! - Missing delimiters at EOF (graceful narrative-only fallback)
 
 pub const STATE_DELIMITER: &str = "---STATE_JSON---";
+pub const SCENE_PROMPT_OPEN_TAG: &str = "<scene_prompt>";
+pub const SCENE_PROMPT_CLOSE_TAG: &str = "</scene_prompt>";
 
 /// Recognized `(open_tag, close_tag)` pairs emitted by reasoning/thinking models
 /// (Qwen 3/3.5, Gemma 4, DeepSeek-R1, etc.).
@@ -60,6 +62,60 @@ enum ParserPhase {
 enum ThoughtState {
     Normal,
     InThought { close_tag: &'static str },
+    InScenePrompt,
+}
+
+/// Extracts and strips any `<scene_prompt>...</scene_prompt>` tags (case-insensitive) from
+/// non-streaming prose, returning `(cleaned_text, last_non_empty_scene_prompt)`.
+pub fn extract_and_strip_scene_prompt(raw: &str) -> (String, Option<String>) {
+    let mut text = raw.to_string();
+    let mut extracted: Option<String> = None;
+
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(open_idx) = lower.find(SCENE_PROMPT_OPEN_TAG) else {
+            break;
+        };
+        let after_open = open_idx + SCENE_PROMPT_OPEN_TAG.len();
+        if let Some(rel_close) = lower[after_open..].find(SCENE_PROMPT_CLOSE_TAG) {
+            let inner = text[after_open..after_open + rel_close]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !inner.is_empty() {
+                extracted = Some(inner);
+            }
+            let end_idx = after_open + rel_close + SCENE_PROMPT_CLOSE_TAG.len();
+            text.replace_range(open_idx..end_idx, "");
+        } else {
+            // Unclosed `<scene_prompt>` tag: drop from visible narrative and keep inner text if non-empty.
+            let inner = text[after_open..]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !inner.is_empty() {
+                extracted = Some(inner);
+            }
+            text.truncate(open_idx);
+            break;
+        }
+    }
+
+    // Strip any orphan closing tag left behind.
+    let lower = text.to_ascii_lowercase();
+    if lower.contains(SCENE_PROMPT_CLOSE_TAG) {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(SCENE_PROMPT_CLOSE_TAG) {
+            let idx = cursor + rel;
+            cleaned.push_str(&text[cursor..idx]);
+            cursor = idx + SCENE_PROMPT_CLOSE_TAG.len();
+        }
+        cleaned.push_str(&text[cursor..]);
+        text = cleaned;
+    }
+
+    (text, extracted)
 }
 
 /// Strips reasoning/thought blocks and stray chat-template control tokens from a complete
@@ -118,6 +174,65 @@ pub fn strip_thinking_blocks(raw: &str) -> String {
     text.trim().to_string()
 }
 
+/// Strips echoed prompt-contract headers (`=== LAYER 1: ... ===`, `PART 1:`, `NARRATIVE:`)
+/// that small quantized models occasionally repeat at the start of their prose output.
+pub fn strip_leaked_prompt_headers(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    let mut start = 0usize;
+    while start < lines.len() {
+        let trimmed = lines[start].trim();
+        if trimmed.is_empty() || is_leaked_header_line(trimmed) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    if start == 0 {
+        return raw.to_string();
+    }
+    lines.drain(0..start);
+    lines.join("\n")
+}
+
+fn is_leaked_header_line(trimmed: &str) -> bool {
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("=== LAYER")
+        || upper.starts_with("== LAYER")
+        || upper == "PART 1:"
+        || upper == "PART 1"
+        || upper.starts_with("PART 1:")
+        || upper.starts_with("PART 1 —")
+        || upper.starts_with("PART 1 -")
+        || upper == "NARRATIVE:"
+        || upper == "(IMMUTABLE) ==="
+    {
+        return true;
+    }
+    // Wrapped continuation of `=== LAYER 1: HARD SYSTEM CONTRACT\n(IMMUTABLE) ===`
+    if upper.ends_with("===") && (upper.contains("LAYER ") || upper.contains("IMMUTABLE") || upper.contains("SYSTEM CONTRACT")) {
+        return true;
+    }
+    false
+}
+
+fn could_be_leaked_header_prefix(s: &str) -> bool {
+    let trimmed = s.trim_start_matches([' ', '\t', '\r', '\n']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    const PREFIXES: &[&str] = &[
+        "=== LAYER",
+        "== LAYER",
+        "PART 1",
+        "NARRATIVE:",
+        "(IMMUTABLE)",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| upper.starts_with(p) || p.starts_with(&upper))
+}
+
 /// Output produced when the stream finishes cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishedStream {
@@ -127,6 +242,8 @@ pub struct FinishedStream {
     pub full_narrative: String,
     /// Cleaned JSON text after `---STATE_JSON---`, or `None` if the model omitted the delimiter.
     pub raw_state_json: Option<String>,
+    /// Compact environment prompt captured from `<scene_prompt>...</scene_prompt>`, if emitted.
+    pub extracted_scene_prompt: Option<String>,
 }
 
 /// Known top-level keys of the Part 2 `TurnStatePayload` JSON contract.
@@ -164,6 +281,10 @@ pub struct DelimitedStreamParser {
     /// Tracks whether the stream is currently at the start of a line (only horizontal whitespace
     /// seen since the last `\n` or start of narrative).
     at_line_start: bool,
+    /// Inner text captured from `<scene_prompt>...</scene_prompt>` tags (stripped from visible prose).
+    scene_prompt_acc: String,
+    /// Tracks whether we are capturing the latest `<scene_prompt>` block (so multiple tags use the latest).
+    scene_prompt_latest: Option<String>,
 }
 
 impl Default for DelimitedStreamParser {
@@ -184,6 +305,8 @@ impl DelimitedStreamParser {
             pre_orphan_narrative: String::new(),
             json_buffer: String::new(),
             at_line_start: true,
+            scene_prompt_acc: String::new(),
+            scene_prompt_latest: None,
         }
     }
 
@@ -241,6 +364,37 @@ impl DelimitedStreamParser {
                     }
                     break;
                 }
+                ThoughtState::InScenePrompt => {
+                    let lower = self.thought_buf.to_ascii_lowercase();
+                    if let Some(idx) = lower.find(SCENE_PROMPT_CLOSE_TAG) {
+                        if idx > 0 {
+                            self.scene_prompt_acc.push_str(&self.thought_buf[..idx]);
+                        }
+                        let normalized = self
+                            .scene_prompt_acc
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !normalized.is_empty() {
+                            self.scene_prompt_latest = Some(normalized);
+                        }
+                        self.scene_prompt_acc.clear();
+                        self.thought_buf
+                            .drain(..idx + SCENE_PROMPT_CLOSE_TAG.len());
+                        self.thought_state = ThoughtState::Normal;
+                        if self.full_narrative.is_empty() && self.pending_narrative.is_empty() {
+                            self.trim_leading_after_thought = true;
+                        }
+                        continue;
+                    }
+                    let keep = longest_ci_prefix_suffix(&self.thought_buf, &[SCENE_PROMPT_CLOSE_TAG]);
+                    let take_len = self.thought_buf.len() - keep;
+                    if take_len > 0 {
+                        self.scene_prompt_acc.push_str(&self.thought_buf[..take_len]);
+                        self.thought_buf.drain(..take_len);
+                    }
+                    break;
+                }
                 ThoughtState::Normal => {
                     if self.trim_leading_after_thought {
                         let trimmed_len = self
@@ -259,12 +413,16 @@ impl DelimitedStreamParser {
 
                     let lower = self.thought_buf.to_ascii_lowercase();
 
-                    // Check for any complete opening thought tag or stray control token.
+                    // Check for any complete opening thought tag, `<scene_prompt>`, or stray control token.
+                    let next_scene_open = lower
+                        .find(SCENE_PROMPT_OPEN_TAG)
+                        .map(|idx| (idx, SCENE_PROMPT_OPEN_TAG.len(), Some("__scene_prompt__")));
                     let next_open = THOUGHT_TAG_PAIRS
                         .iter()
                         .filter_map(|&(open, close)| {
                             lower.find(open).map(|idx| (idx, open.len(), Some(close)))
                         })
+                        .chain(next_scene_open)
                         .chain(STRAY_CONTROL_TOKENS.iter().filter_map(|&tok| {
                             lower.find(tok).map(|idx| (idx, tok.len(), None))
                         }))
@@ -276,7 +434,12 @@ impl DelimitedStreamParser {
                         }
                         self.thought_buf.drain(..idx + tag_len);
                         if let Some(close_tag) = close_opt {
-                            self.thought_state = ThoughtState::InThought { close_tag };
+                            if close_tag == "__scene_prompt__" {
+                                self.scene_prompt_acc.clear();
+                                self.thought_state = ThoughtState::InScenePrompt;
+                            } else {
+                                self.thought_state = ThoughtState::InThought { close_tag };
+                            }
                         }
                         continue;
                     }
@@ -346,6 +509,34 @@ impl DelimitedStreamParser {
             ParserPhase::Narrative => {
                 self.pending_narrative.push_str(chunk);
 
+                // Suppress echoed prompt headers (e.g. `=== LAYER 1: HARD SYSTEM CONTRACT ===`)
+                // at the very start of narration before emitting any visible prose.
+                if self.full_narrative.is_empty() {
+                    loop {
+                        let trimmed_start = self
+                            .pending_narrative
+                            .trim_start_matches([' ', '\t', '\r', '\n']);
+                        if trimmed_start.is_empty() {
+                            break;
+                        }
+                        if let Some(nl) = self.pending_narrative.find('\n') {
+                            let first_line = self.pending_narrative[..nl].trim();
+                            if first_line.is_empty() || is_leaked_header_line(first_line) {
+                                self.pending_narrative.drain(..=nl);
+                                self.at_line_start = true;
+                                continue;
+                            }
+                            break;
+                        }
+                        if could_be_leaked_header_prefix(&self.pending_narrative)
+                            && self.pending_narrative.len() < 120
+                        {
+                            return None;
+                        }
+                        break;
+                    }
+                }
+
                 match scan_narrative_for_state_start(&self.pending_narrative, self.at_line_start) {
                     StateScanResult::Matched {
                         narrative_cut,
@@ -392,6 +583,22 @@ impl DelimitedStreamParser {
     pub fn finish(mut self) -> FinishedStream {
         let mut extra_trailing = String::new();
 
+        // If EOF arrives inside an unclosed `<scene_prompt>` tag, save captured prompt text without
+        // leaking it into narrative prose.
+        if matches!(self.thought_state, ThoughtState::InScenePrompt) {
+            self.scene_prompt_acc.push_str(&self.thought_buf);
+            self.thought_buf.clear();
+            let normalized = self
+                .scene_prompt_acc
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !normalized.is_empty() {
+                self.scene_prompt_latest = Some(normalized);
+            }
+            self.scene_prompt_acc.clear();
+        }
+
         // Flush any remaining partial tag bytes from `thought_buf` if we are NOT inside an
         // unclosed thought block. (An unclosed thought block is dropped rather than leaked.)
         if matches!(self.thought_state, ThoughtState::Normal) && !self.thought_buf.is_empty() {
@@ -409,6 +616,8 @@ impl DelimitedStreamParser {
                 }
             }
         }
+
+        let extracted_scene_prompt = self.scene_prompt_latest.take();
 
         match self.phase {
             ParserPhase::Narrative => {
@@ -431,35 +640,60 @@ impl DelimitedStreamParser {
                 if let Some((narrative_only, cleaned_json)) =
                     split_inline_or_trailing_state_json(&self.full_narrative)
                 {
+                    let (stripped_narr, fallback_prompt) =
+                        extract_and_strip_scene_prompt(&narrative_only);
+                    let cleaned_narrative = strip_leaked_prompt_headers(&stripped_narr)
+                        .trim_end()
+                        .to_string();
                     return FinishedStream {
                         trailing_narrative: String::new(),
-                        full_narrative: narrative_only,
+                        full_narrative: cleaned_narrative,
                         raw_state_json: if cleaned_json.is_empty() {
                             None
                         } else {
                             Some(cleaned_json)
                         },
+                        extracted_scene_prompt: extracted_scene_prompt.or(fallback_prompt),
                     };
                 }
 
+                let (stripped_narr, fallback_prompt) =
+                    extract_and_strip_scene_prompt(&self.full_narrative);
+                let cleaned_narrative = strip_leaked_prompt_headers(&stripped_narr)
+                    .trim_end()
+                    .to_string();
+                let cleaned_trailing = if cleaned_narrative.is_empty() {
+                    String::new()
+                } else {
+                    trailing
+                };
                 FinishedStream {
-                    trailing_narrative: trailing,
-                    full_narrative: self.full_narrative.trim_end().to_string(),
+                    trailing_narrative: cleaned_trailing,
+                    full_narrative: cleaned_narrative,
                     raw_state_json: None,
+                    extracted_scene_prompt: extracted_scene_prompt.or(fallback_prompt),
                 }
             }
             ParserPhase::StateJson => {
-                let cleaned_json_raw = strip_thinking_blocks(&self.json_buffer);
+                let (json_no_scene_tag, json_prompt) =
+                    extract_and_strip_scene_prompt(&self.json_buffer);
+                let cleaned_json_raw = strip_thinking_blocks(&json_no_scene_tag);
                 let cleaned = strip_markdown_json_fences(&cleaned_json_raw);
                 let raw_state_json = if cleaned.is_empty() {
                     None
                 } else {
                     Some(cleaned)
                 };
+                let (stripped_narr, narr_prompt) =
+                    extract_and_strip_scene_prompt(&self.full_narrative);
+                let cleaned_narrative = strip_leaked_prompt_headers(&stripped_narr)
+                    .trim_end()
+                    .to_string();
                 FinishedStream {
                     trailing_narrative: extra_trailing,
-                    full_narrative: self.full_narrative.trim_end().to_string(),
+                    full_narrative: cleaned_narrative,
                     raw_state_json,
+                    extracted_scene_prompt: extracted_scene_prompt.or(json_prompt).or(narr_prompt),
                 }
             }
         }
@@ -473,6 +707,8 @@ const ALL_NORMAL_MODE_TAGS: &[&str] = &[
     "<thought>",
     "<thinking>",
     "<reasoning>",
+    "<scene_prompt>",
+    "</scene_prompt>",
     "<channel|>",
     "<|/thought|>",
     "</think>",
@@ -1299,5 +1535,32 @@ mod tests {
         }
         let d2 = p2.finish();
         assert_eq!(d2.full_narrative, "You knock on Gareth's cabin door.");
+    }
+
+    #[test]
+    fn extracts_and_strips_scene_prompt_across_single_byte_chunks() {
+        let input = "Cold mist curls across the broken arches.\n<scene_prompt>rain-lashed obsidian bridge over a glowing chasm, wide angle, no people</scene_prompt>\n---STATE_JSON---\n{\"scene\":{\"biome\":\"ruins\"}}";
+        let mut parser = DelimitedStreamParser::new();
+        let mut streamed = String::new();
+        for ch in input.chars() {
+            let mut buf = [0u8; 4];
+            if let Some(d) = parser.push_chunk(ch.encode_utf8(&mut buf)) {
+                streamed.push_str(&d);
+            }
+        }
+        let done = parser.finish();
+        streamed.push_str(&done.trailing_narrative);
+
+        assert!(!streamed.contains("scene_prompt"));
+        assert!(!streamed.contains("obsidian bridge"));
+        assert_eq!(done.full_narrative, "Cold mist curls across the broken arches.");
+        assert_eq!(
+            done.extracted_scene_prompt.as_deref(),
+            Some("rain-lashed obsidian bridge over a glowing chasm, wide angle, no people")
+        );
+        assert_eq!(
+            done.raw_state_json.as_deref(),
+            Some("{\"scene\":{\"biome\":\"ruins\"}}")
+        );
     }
 }

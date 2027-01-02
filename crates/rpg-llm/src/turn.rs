@@ -1,9 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use crate::error::LlmError;
-use crate::prompt::{build_json_repair_messages, build_turn_messages, TurnPromptInput};
+use crate::prompt::{
+    build_json_repair_messages, build_narrative_rescue_messages, build_turn_messages,
+    TurnPromptInput,
+};
 use crate::provider::{LlmProvider, TokenSink};
-use crate::stream_parser::{strip_thinking_blocks, DelimitedStreamParser};
+use crate::stream_parser::{
+    strip_leaked_prompt_headers, strip_thinking_blocks, DelimitedStreamParser,
+};
 use crate::types::{
     CancellationToken, CompletionRequest, TurnStatePayload, UsageStats,
 };
@@ -213,7 +218,17 @@ pub async fn execute_turn_with_status(
 
     let mut total_usage = stream_response.usage;
     let finish_reason = stream_response.finish_reason;
-    let narrative = finished.full_narrative;
+    let mut narrative = finished.full_narrative;
+    let extracted_scene_prompt = finished
+        .extracted_scene_prompt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let apply_extracted_scene_prompt = |payload: &mut TurnStatePayload| {
+        if let Some(ref scene_prompt) = extracted_scene_prompt {
+            payload.image_prompt = Some(scene_prompt.clone());
+        }
+    };
 
     if narrative.trim().is_empty() && finished.raw_state_json.is_none() {
         return Err(LlmError::StreamParse(
@@ -222,9 +237,47 @@ pub async fn execute_turn_with_status(
         ));
     }
 
+    // Small on-device models occasionally skip PART 1 prose and jump straight to
+    // `---STATE_JSON---`. Rescue with one lightweight prose-only completion so a turn
+    // never renders blank.
+    if narrative.trim().is_empty() && finished.raw_state_json.is_some() && !cancel.is_cancelled() {
+        if let Some(ref cb) = on_status {
+            cb(TurnStreamPhase::StreamingNarrative);
+        }
+        let rescue_messages =
+            build_narrative_rescue_messages(input, finished.raw_state_json.as_deref());
+        let rescue_request = CompletionRequest::new(rescue_messages)
+            .with_temperature(config.temperature.clamp(0.4, 0.85))
+            .with_max_tokens(config.max_tokens.min(384));
+
+        if let Ok(rescue_resp) = provider.complete(rescue_request, cancel.clone()).await {
+            total_usage.accumulate(&rescue_resp.usage);
+            let mut rescue_parser = DelimitedStreamParser::new();
+            let _ = rescue_parser.push_chunk(&rescue_resp.content);
+            let rescued = rescue_parser.finish().full_narrative;
+            let cleaned = strip_leaked_prompt_headers(&strip_thinking_blocks(&rescued))
+                .trim()
+                .to_string();
+            if !cleaned.is_empty() {
+                if let Some(ref sink) = on_narrative_delta {
+                    sink(&cleaned);
+                }
+                narrative = cleaned;
+            }
+        }
+    }
+
+    if narrative.trim().is_empty() {
+        return Err(LlmError::StreamParse(
+            "model returned state JSON without narrative prose; tap Regenerate to retry"
+                .to_string(),
+        ));
+    }
+
     let initial_error = match finished.raw_state_json.as_deref() {
         Some(raw_json) => match parse_state_payload(raw_json) {
-            Ok(payload) => {
+            Ok(mut payload) => {
+                apply_extracted_scene_prompt(&mut payload);
                 return Ok(TurnResult {
                     narrative,
                     state: payload.clone(),
@@ -242,9 +295,11 @@ pub async fn execute_turn_with_status(
 
     let timed_out_primary = finish_reason.as_deref() == Some("timeout");
     if !config.enable_json_repair || narrative.trim().is_empty() || timed_out_primary {
+        let mut fallback = TurnStatePayload::fallback_from_scene(input.campaign.current_scene);
+        apply_extracted_scene_prompt(&mut fallback);
         return Ok(TurnResult {
             narrative,
-            state: TurnStatePayload::fallback_from_scene(input.campaign.current_scene),
+            state: fallback,
             parsed_state: None,
             outcome: TurnParseOutcome::RawNarrativeFallback {
                 initial_error,
@@ -294,7 +349,8 @@ pub async fn execute_turn_with_status(
             total_usage.accumulate(&repair_resp.usage);
             let cleaned = extract_json_object(&repair_resp.content);
             match parse_state_payload(&cleaned) {
-                Ok(repaired) => {
+                Ok(mut repaired) => {
+                    apply_extracted_scene_prompt(&mut repaired);
                     return Ok(TurnResult {
                         narrative,
                         state: repaired.clone(),
@@ -318,9 +374,11 @@ pub async fn execute_turn_with_status(
         Err(err) => err.to_string(),
     };
 
+    let mut fallback = TurnStatePayload::fallback_from_scene(input.campaign.current_scene);
+    apply_extracted_scene_prompt(&mut fallback);
     Ok(TurnResult {
         narrative,
-        state: TurnStatePayload::fallback_from_scene(input.campaign.current_scene),
+        state: fallback,
         parsed_state: None,
         outcome: TurnParseOutcome::RawNarrativeFallback {
             initial_error,

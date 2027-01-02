@@ -15,10 +15,15 @@ import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.forgeandfable.app.art.BgRemover
+import com.forgeandfable.app.art.QnnArtRunner
 import java.io.File
 import java.security.KeyStore
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -50,6 +55,33 @@ class MulticastLockArgs {
     var enabled: Boolean = false
 }
 
+@InvokeArg
+class ProbeNativeArtArgs {
+    var modelsDir: String = ""
+}
+
+@InvokeArg
+class RunQnnArtArgs {
+    var kind: String = "scene_backdrop"
+    var packDir: String = ""
+    var prompt: String = ""
+    var negativePrompt: String = ""
+    var width: Int = 512
+    var height: Int = 384
+    var steps: Int = 4
+    var seed: Long = 42L
+    var outputPath: String = ""
+    var outputFormat: String = "png"
+}
+
+@InvokeArg
+class RemoveBgArgs {
+    var inputPath: String = ""
+    var outputPath: String = ""
+    var modelPath: String? = null
+    var releaseAfter: Boolean = false
+}
+
 /**
  * Tauri v2 Android native plugin for Forge & Fable (Milestone 5).
  *
@@ -65,6 +97,12 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
     private val prefsName = "forge_and_fable_encrypted_secrets"
     private var multicastLock: WifiManager.MulticastLock? = null
     private var adspLibraryPathConfigured: Boolean = false
+    private val artExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ff-art-worker").apply { isDaemon = true }
+    }
+    private val artCancelFlag = AtomicBoolean(false)
+    private val qnnArtRunner: QnnArtRunner by lazy { QnnArtRunner(activity.applicationContext) }
+    private val bgRemover: BgRemover by lazy { BgRemover(activity.applicationContext) }
 
     init {
         // Configure ADSP_LIBRARY_PATH eagerly before Rust/llama.cpp initializes ggml-hexagon
@@ -308,5 +346,91 @@ class ForgeFableMobilePlugin(private val activity: Activity) : Plugin(activity) 
         } catch (e: Exception) {
             invoke.reject("failed to toggle Wi-Fi multicast lock: ${e.message}")
         }
+    }
+
+    @Command
+    fun probeNativeArt(invoke: Invoke) {
+        val args = invoke.parseArgs(ProbeNativeArtArgs::class.java)
+        val modelsDir = args.modelsDir.ifBlank { File(activity.filesDir, "models").absolutePath }
+        val soc = qnnArtRunner.detectedSocLabel()
+        val isFlagship = qnnArtRunner.isFlagshipSnapdragon()
+        val packs = qnnArtRunner.probeInstalledPacks(modelsDir)
+        val bgPath = bgRemover.resolveModelPath(modelsDir = modelsDir)
+
+        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+
+        val packsJson = JSArray()
+        packs.forEach { packsJson.put(it) }
+
+        val out = JSObject()
+        out.put("qnnHtpReady", isFlagship && packs.isNotEmpty() && probeHexagonRpcAvailable())
+        out.put("detectedSoc", soc)
+        out.put("installedQnnPacks", packsJson)
+        out.put("bgRemoverReady", bgPath != null)
+        if (bgPath != null) out.put("bgRemoverPath", bgPath)
+        out.put("availableRamMb", memInfo.availMem / (1024L * 1024L))
+        invoke.resolve(out)
+    }
+
+    @Command
+    fun runQnnArt(invoke: Invoke) {
+        val args = invoke.parseArgs(RunQnnArtArgs::class.java)
+        artCancelFlag.set(false)
+        artExecutor.submit {
+            try {
+                val outPath = qnnArtRunner.generate(
+                    kind = args.kind,
+                    packDir = args.packDir,
+                    prompt = args.prompt,
+                    negPrompt = args.negativePrompt,
+                    width = args.width,
+                    height = args.height,
+                    steps = args.steps,
+                    seed = args.seed,
+                    outputPath = args.outputPath,
+                    outputFormat = args.outputFormat,
+                    cancelFlag = artCancelFlag,
+                )
+                invoke.resolve(
+                    JSObject()
+                        .put("filePath", outPath)
+                        .put("backendLabel", "qnn_htp")
+                )
+            } catch (e: InterruptedException) {
+                invoke.reject("[cancelled] ${e.message ?: "QNN art generation cancelled"}")
+            } catch (t: Throwable) {
+                invoke.reject("QNN art failed: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    @Command
+    fun removeBackground(invoke: Invoke) {
+        val args = invoke.parseArgs(RemoveBgArgs::class.java)
+        artExecutor.submit {
+            try {
+                val outPath = bgRemover.removeBackground(
+                    inputPath = args.inputPath,
+                    outputPath = args.outputPath,
+                    modelPath = args.modelPath,
+                    releaseAfter = args.releaseAfter,
+                )
+                invoke.resolve(
+                    JSObject()
+                        .put("filePath", outPath)
+                        .put("cutoutApplied", true)
+                )
+            } catch (t: Throwable) {
+                invoke.reject("Background removal failed: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    @Command
+    fun cancelNativeArt(invoke: Invoke) {
+        artCancelFlag.set(true)
+        invoke.resolve(JSObject().put("ok", true))
     }
 }
